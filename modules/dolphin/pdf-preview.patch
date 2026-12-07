@@ -1,0 +1,390 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index da80eee..e2990be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -94,6 +94,8 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+     TextEditor
+ )
+ 
++find_package(Poppler REQUIRED COMPONENTS Qt6)
++
+ find_package(KF6UserFeedback ${KF6_MIN_VERSION})
+ set_package_properties(KF6UserFeedback
+         PROPERTIES TYPE OPTIONAL
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9ac89b9..aa712c9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -431,12 +431,14 @@ if(HAVE_BALOO)
+         panels/information/pixmapviewer.cpp
+         panels/information/mediawidget.cpp
+         panels/information/textpreviewwidget.cpp
++        panels/information/pdfpreviewwidget.cpp
+         settings/interface/panelsettingspage.cpp
+         panels/information/informationpanel.h
+         panels/information/informationpanelcontent.h
+         panels/information/pixmapviewer.h
+         panels/information/mediawidget.h
+         panels/information/textpreviewwidget.h
++        panels/information/pdfpreviewwidget.h
+         settings/interface/panelsettingspage.h
+     )
+ 
+@@ -448,6 +450,7 @@ if(HAVE_BALOO)
+         Qt::Multimedia
+         Qt::MultimediaWidgets
+         KF6::TextEditor
++        Poppler::Qt6
+     )
+ endif()
+ 
+diff --git a/src/panels/information/informationpanelcontent.cpp b/src/panels/information/informationpanelcontent.cpp
+index 9eb5a4a..b98d834 100644
+--- a/src/panels/information/informationpanelcontent.cpp
++++ b/src/panels/information/informationpanelcontent.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "dolphin_informationpanelsettings.h"
+ #include "mediawidget.h"
++#include "pdfpreviewwidget.h"
+ #include "pixmapviewer.h"
+ #include "textpreviewwidget.h"
+ 
+@@ -46,6 +47,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     , m_preview(nullptr)
+     , m_mediaWidget(nullptr)
+     , m_textPreview(nullptr)
++    , m_pdfPreview(nullptr)
+     , m_nameLabel(nullptr)
+     , m_metaDataWidget(nullptr)
+     , m_metaDataArea(nullptr)
+@@ -84,10 +86,27 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     m_textPreview->setMinimumHeight(KIconLoader::SizeEnormous);
+     connect(m_textPreview, &TextPreviewWidget::loaded, this, [this]() {
+         m_preview->hide();
++        m_pdfPreview->clear();
++        m_pdfPreview->hide();
+         m_textPreview->show();
+     });
+     connect(m_textPreview, &TextPreviewWidget::failed, this, [this]() {
+         m_textPreview->hide();
++        m_pdfPreview->clear();
++        m_pdfPreview->hide();
++        m_preview->show();
++    });
++
++    m_pdfPreview = new PdfPreviewWidget(parent);
++    m_pdfPreview->hide();
++    m_pdfPreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
++    m_pdfPreview->setMinimumHeight(KIconLoader::SizeEnormous);
++    connect(m_pdfPreview, &PdfPreviewWidget::loaded, this, [this]() {
++        m_preview->hide();
++        m_pdfPreview->show();
++    });
++    connect(m_pdfPreview, &PdfPreviewWidget::failed, this, [this]() {
++        m_pdfPreview->hide();
+         m_preview->show();
+     });
+ 
+@@ -150,6 +169,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     layout->addWidget(m_preview);
+     layout->addWidget(m_mediaWidget);
+     layout->addWidget(m_textPreview);
++    layout->addWidget(m_pdfPreview);
+     layout->addWidget(m_nameLabel);
+     layout->addWidget(new KSeparator());
+     layout->addWidget(m_configureLabel);
+@@ -224,6 +244,8 @@ void InformationPanelContent::refreshPreview()
+         if (isSearchUrl) {
+             m_textPreview->clear();
+             m_textPreview->hide();
++            m_pdfPreview->clear();
++            m_pdfPreview->hide();
+             m_preview->show();
+             m_mediaWidget->hide();
+ 
+@@ -241,6 +263,8 @@ void InformationPanelContent::refreshPreview()
+             if (useMedia) {
+                 m_textPreview->clear();
+                 m_textPreview->hide();
++                m_pdfPreview->clear();
++                m_pdfPreview->hide();
+ 
+                 // change the cursor of the preview
+                 m_preview->setCursor(Qt::PointingHandCursor);
+@@ -273,14 +297,21 @@ void InformationPanelContent::refreshPreview()
+                 // When we don't need it, hide the media widget first to avoid flickering
+                 m_mediaWidget->hide();
+                 if (TextPreviewWidget::canPreview(m_item)) {
+-                    // Keep the text widget up while the next text loads, so
+-                    // that stepping through text files doesn't make the
++                    // Keep the text or PDF widget up while the next text
++                    // loads, so that stepping through files doesn't make the
+                     // layout jump.
+-                    m_preview->setVisible(!m_textPreview->isVisible());
++                    m_preview->setVisible(!m_textPreview->isVisible() && !m_pdfPreview->isVisible());
+                     m_textPreview->showItem(m_item);
++                } else if (PdfPreviewWidget::canPreview(m_item)) {
++                    // Opens at once, so the switch is not seen.
++                    m_textPreview->clear();
++                    m_textPreview->hide();
++                    m_pdfPreview->showItem(m_item);
+                 } else {
+                     m_textPreview->clear();
+                     m_textPreview->hide();
++                    m_pdfPreview->clear();
++                    m_pdfPreview->hide();
+                     m_preview->show();
+                 }
+                 m_preview->removeEventFilter(m_mediaWidget);
+@@ -293,6 +324,8 @@ void InformationPanelContent::refreshPreview()
+         m_mediaWidget->hide();
+         m_textPreview->clear();
+         m_textPreview->hide();
++        m_pdfPreview->clear();
++        m_pdfPreview->hide();
+     }
+ }
+ 
+@@ -327,11 +360,13 @@ void InformationPanelContent::showItems(const KFileItemList &items)
+ 
+     m_mediaWidget->hide();
+ 
+-    if (m_textPreview->isVisible()) {
++    if (m_textPreview->isVisible() || m_pdfPreview->isVisible()) {
+         m_textPreview->hide();
++        m_pdfPreview->hide();
+         m_preview->setVisible(InformationPanelSettings::previewsShown());
+     }
+     m_textPreview->clear();
++    m_pdfPreview->clear();
+ 
+     m_item = KFileItem();
+ }
+@@ -499,6 +534,7 @@ void InformationPanelContent::adjustWidgetSizes(int width)
+     // try to increase the preview as large as possible
+     m_preview->setSizeHint(QSize(maxWidth, maxWidth));
+     m_textPreview->setSizeHint(QSize(maxWidth, maxWidth));
++    m_pdfPreview->setSizeHint(QSize(maxWidth, maxWidth));
+ 
+     // assure that the size of the video player is the same as the preview size
+     m_mediaWidget->setVideoSize(QSize(maxWidth, maxWidth));
+diff --git a/src/panels/information/informationpanelcontent.h b/src/panels/information/informationpanelcontent.h
+index c2e590a..b71247f 100644
+--- a/src/panels/information/informationpanelcontent.h
++++ b/src/panels/information/informationpanelcontent.h
+@@ -17,6 +17,7 @@
+ 
+ class KFileItemList;
+ class MediaWidget;
++class PdfPreviewWidget;
+ class PixmapViewer;
+ class TextPreviewWidget;
+ class QPixmap;
+@@ -149,6 +150,7 @@ private:
+     PixmapViewer *m_preview;
+     MediaWidget *m_mediaWidget;
+     TextPreviewWidget *m_textPreview;
++    PdfPreviewWidget *m_pdfPreview;
+     QTextEdit *m_nameLabel;
+     Baloo::FileMetaDataWidget *m_metaDataWidget;
+     QScrollArea *m_metaDataArea;
+diff --git a/src/panels/information/pdfpreviewwidget.cpp b/src/panels/information/pdfpreviewwidget.cpp
+new file mode 100644
+index 0000000..bdfd7f0
+--- /dev/null
++++ b/src/panels/information/pdfpreviewwidget.cpp
+@@ -0,0 +1,126 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "pdfpreviewwidget.h"
++
++#include <KActionCollection>
++#include <KConfigGroup>
++#include <KFileItem>
++#include <KPluginFactory>
++#include <KPluginMetaData>
++#include <KSharedConfig>
++#include <KParts/ReadWritePart>
++
++#include <poppler-qt6.h>
++
++#include <QKeyEvent>
++#include <QMimeDatabase>
++#include <QVBoxLayout>
++
++PdfPreviewWidget::PdfPreviewWidget(QWidget *parent)
++    : QWidget(parent)
++    , m_partLoadFailed(false)
++{
++    m_layout = new QVBoxLayout(this);
++    m_layout->setContentsMargins(0, 0, 0, 0);
++}
++
++PdfPreviewWidget::~PdfPreviewWidget()
++{
++    delete m_part;
++}
++
++bool PdfPreviewWidget::canPreview(const KFileItem &item)
++{
++    return !item.isDir() && !item.localPath().isEmpty()
++        && QMimeDatabase().mimeTypeForName(item.mimetype()).inherits(QStringLiteral("application/pdf"));
++}
++
++void PdfPreviewWidget::showItem(const KFileItem &item)
++{
++    const QString path = item.localPath();
++
++    // Okular reports a damaged file in a message box, asks for a missing
++    // password in a dialog and asks before honouring a document that wants
++    // to open full screen; none of that belongs to merely selecting a file.
++    const std::unique_ptr<Poppler::Document> document = Poppler::Document::load(path);
++    if (!document || document->isLocked() || document->pageMode() == Poppler::Document::FullScreen || !loadPart()
++        || !m_part->openUrl(QUrl::fromLocalFile(path))) {
++        clear();
++        Q_EMIT failed();
++        return;
++    }
++    Q_EMIT loaded();
++}
++
++void PdfPreviewWidget::clear()
++{
++    if (m_part) {
++        m_part->closeUrl();
++    }
++}
++
++void PdfPreviewWidget::setSizeHint(const QSize &size)
++{
++    m_sizeHint = size;
++    updateGeometry();
++}
++
++QSize PdfPreviewWidget::sizeHint() const
++{
++    return m_sizeHint;
++}
++
++bool PdfPreviewWidget::event(QEvent *event)
++{
++    // Zoom, copy and the like are also Dolphin shortcuts, and Qt refuses to choose
++    // between two actions with one key. While the document has focus, Okular's action wins.
++    if (event->type() == QEvent::ShortcutOverride && m_part) {
++        auto *keyEvent = static_cast<QKeyEvent *>(event);
++        const QKeySequence key(keyEvent->keyCombination());
++        const auto actions = m_part->actionCollection()->actions();
++        for (QAction *action : actions) {
++            if (action->isEnabled() && action->shortcuts().contains(key)) {
++                keyEvent->accept();
++                action->trigger();
++                return true;
++            }
++        }
++    }
++    return QWidget::event(event);
++}
++
++bool PdfPreviewWidget::loadPart()
++{
++    if (m_part || m_partLoadFailed) {
++        return m_part;
++    }
++
++    // Okular's own settings file would make zooming here change how Okular
++    // opens files. In this one, the side panel stays closed, the page bar
++    // shows, pop-up notices stay off and the mouse selects text. (Okular's
++    // viewer mode has no text selection or copying.)
++    const QString configFileName = QStringLiteral("dolphin-okularpartrc");
++    const KSharedConfig::Ptr config = KSharedConfig::openConfig(configFileName);
++    config->group(QStringLiteral("General")).writeEntry("ShowOSD", false);
++    config->group(QStringLiteral("Main View")).writeEntry("ShowLeftPanel", false);
++    config->group(QStringLiteral("Main View")).writeEntry("ShowBottomBar", true);
++    config->group(QStringLiteral("PageView")).writeEntry("MouseMode", QStringLiteral("TextSelect"));
++    config->sync();
++
++    const QVariantList args = {QString(QStringLiteral("ConfigFileName=") + configFileName)};
++    const auto result = KPluginFactory::instantiatePlugin<KParts::ReadWritePart>(KPluginMetaData(QStringLiteral("kf6/parts/okularpart")), this, args);
++    m_part = result.plugin;
++    if (!m_part) {
++        m_partLoadFailed = true;
++        return false;
++    }
++
++    // Read-only, so there are no annotations to be asked to save.
++    m_part->setReadWrite(false);
++    m_layout->addWidget(m_part->widget());
++    return true;
++}
++
++#include "moc_pdfpreviewwidget.cpp"
+diff --git a/src/panels/information/pdfpreviewwidget.h b/src/panels/information/pdfpreviewwidget.h
+new file mode 100644
+index 0000000..3b4f534
+--- /dev/null
++++ b/src/panels/information/pdfpreviewwidget.h
+@@ -0,0 +1,61 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef PDFPREVIEWWIDGET_H
++#define PDFPREVIEWWIDGET_H
++
++#include <QPointer>
++#include <QWidget>
++
++class KFileItem;
++class QVBoxLayout;
++
++namespace KParts
++{
++class ReadWritePart;
++}
++
++/**
++ * @brief Shows a local PDF file, all pages, in an embedded read-only Okular.
++ *
++ * Okular is loaded when the first PDF is shown. Emits loaded() once the document
++ * is shown, or failed() when it cannot be: Okular is not installed, the file is
++ * damaged, or it needs a password or full screen (Okular would ask in a dialog).
++ */
++class PdfPreviewWidget : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit PdfPreviewWidget(QWidget *parent = nullptr);
++    ~PdfPreviewWidget() override;
++
++    static bool canPreview(const KFileItem &item);
++
++    void showItem(const KFileItem &item);
++
++    /** Closes the shown document. */
++    void clear();
++
++    /** Takes the size the thumbnail would, so the metadata below keeps its place. */
++    void setSizeHint(const QSize &size);
++    QSize sizeHint() const override;
++
++protected:
++    bool event(QEvent *event) override;
++
++Q_SIGNALS:
++    void loaded();
++    void failed();
++
++private:
++    bool loadPart();
++
++    QPointer<KParts::ReadWritePart> m_part;
++    bool m_partLoadFailed;
++    QVBoxLayout *m_layout;
++    QSize m_sizeHint;
++};
++
++#endif

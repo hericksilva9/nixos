@@ -176,10 +176,10 @@ index e305edd..c2e590a 100644
      QScrollArea *m_metaDataArea;
 diff --git a/src/panels/information/textpreviewwidget.cpp b/src/panels/information/textpreviewwidget.cpp
 new file mode 100644
-index 0000000..f096fa5
+index 0000000..400534d
 --- /dev/null
 +++ b/src/panels/information/textpreviewwidget.cpp
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,183 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -194,6 +194,9 @@ index 0000000..f096fa5
 +#include <KTextEditor/Editor>
 +#include <KTextEditor/View>
 +
++#include <KActionCollection>
++
++#include <QKeyEvent>
 +#include <QMimeDatabase>
 +#include <QStringDecoder>
 +#include <QVBoxLayout>
@@ -278,6 +281,25 @@ index 0000000..f096fa5
 +    return m_sizeHint;
 +}
 +
++bool TextPreviewWidget::event(QEvent *event)
++{
++    // Find, copy, zoom and the like are also Dolphin shortcuts, and Qt refuses to choose
++    // between two actions with one key. While the text has focus, the editor's action wins.
++    if (event->type() == QEvent::ShortcutOverride) {
++        auto *keyEvent = static_cast<QKeyEvent *>(event);
++        const QKeySequence key(keyEvent->keyCombination());
++        const auto actions = m_view->actionCollection()->actions();
++        for (QAction *action : actions) {
++            if (action->isEnabled() && action->shortcuts().contains(key)) {
++                keyEvent->accept();
++                action->trigger();
++                return true;
++            }
++        }
++    }
++    return QWidget::event(event);
++}
++
 +void TextPreviewWidget::slotData(KIO::Job *job, const QByteArray &data)
 +{
 +    Q_UNUSED(job)
@@ -343,10 +365,10 @@ index 0000000..f096fa5
 +#include "moc_textpreviewwidget.cpp"
 diff --git a/src/panels/information/textpreviewwidget.h b/src/panels/information/textpreviewwidget.h
 new file mode 100644
-index 0000000..01cb00f
+index 0000000..588b7de
 --- /dev/null
 +++ b/src/panels/information/textpreviewwidget.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,75 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -397,6 +419,9 @@ index 0000000..01cb00f
 +    /** Takes the size the thumbnail would, so the metadata below keeps its place. */
 +    void setSizeHint(const QSize &size);
 +    QSize sizeHint() const override;
++
++protected:
++    bool event(QEvent *event) override;
 +
 +Q_SIGNALS:
 +    void loaded();

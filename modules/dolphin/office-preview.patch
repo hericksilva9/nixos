@@ -1,0 +1,791 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e2990be..d9543d5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,6 +96,9 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+ 
+ find_package(Poppler REQUIRED COMPONENTS Qt6)
+ 
++# Only the LibreOfficeKit headers; LibreOffice itself is loaded at runtime.
++find_path(LIBREOFFICEKIT_INCLUDE_DIR LibreOfficeKit/LibreOfficeKit.h PATH_SUFFIXES libreoffice REQUIRED)
++
+ find_package(KF6UserFeedback ${KF6_MIN_VERSION})
+ set_package_properties(KF6UserFeedback
+         PROPERTIES TYPE OPTIONAL
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index aa712c9..47781f6 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -432,6 +432,7 @@ if(HAVE_BALOO)
+         panels/information/mediawidget.cpp
+         panels/information/textpreviewwidget.cpp
+         panels/information/pdfpreviewwidget.cpp
++        panels/information/officerenderer.cpp
+         settings/interface/panelsettingspage.cpp
+         panels/information/informationpanel.h
+         panels/information/informationpanelcontent.h
+@@ -439,6 +440,7 @@ if(HAVE_BALOO)
+         panels/information/mediawidget.h
+         panels/information/textpreviewwidget.h
+         panels/information/pdfpreviewwidget.h
++        panels/information/officerenderer.h
+         settings/interface/panelsettingspage.h
+     )
+ 
+@@ -452,6 +454,11 @@ if(HAVE_BALOO)
+         KF6::TextEditor
+         Poppler::Qt6
+     )
++
++    add_executable(dolphin-office-preview panels/information/dolphin-office-preview.cpp)
++    target_include_directories(dolphin-office-preview PRIVATE ${LIBREOFFICEKIT_INCLUDE_DIR})
++    target_link_libraries(dolphin-office-preview ${CMAKE_DL_LIBS})
++    install(TARGETS dolphin-office-preview DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+ endif()
+ 
+ if(HAVE_KUSERFEEDBACK)
+diff --git a/src/config-dolphin.h.cmake b/src/config-dolphin.h.cmake
+index b7d6c35..472d2a3 100644
+--- a/src/config-dolphin.h.cmake
++++ b/src/config-dolphin.h.cmake
+@@ -6,6 +6,7 @@
+ #cmakedefine01 HAVE_X11
+ 
+ #define KDE_INSTALL_FULL_DATADIR "${KDE_INSTALL_FULL_DATADIR}"
++#define KDE_INSTALL_FULL_LIBEXECDIR "${KDE_INSTALL_FULL_LIBEXECDIR}"
+ 
+ /** The name of the package that needs to be installed so URLs starting with "admin:" can be opened in Dolphin. */
+ #cmakedefine ADMIN_WORKER_PACKAGE_NAME "@ADMIN_WORKER_PACKAGE_NAME@"
+diff --git a/src/panels/information/dolphin-office-preview.cpp b/src/panels/information/dolphin-office-preview.cpp
+new file mode 100644
+index 0000000..fb52303
+--- /dev/null
++++ b/src/panels/information/dolphin-office-preview.cpp
+@@ -0,0 +1,210 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++/* Renders office documents for the Information Panel.
++ *
++ * LibreOffice runs here rather than inside Dolphin, so a document that
++ * crashes it only takes this process down.
++ *
++ * Usage: dolphin-office-preview <profile directory> <profile url>
++ *
++ * Requests arrive on stdin and replies leave on stdout, one at a time. A
++ * request is a native uint32 length followed by that many bytes: a command
++ * and its arguments, each ended by a NUL. A reply is a native uint32 status
++ * (0 for success), a uint32 length and that many bytes: empty, or an error
++ * message.
++ *
++ *   export <document url> <pdf url>    the document saved as pdf
++ *
++ * End of file on stdin means Dolphin is gone. */
++
++#include <LibreOfficeKit/LibreOfficeKit.h>
++#include <LibreOfficeKit/LibreOfficeKitInit.h>
++
++#include <cerrno>
++#include <csignal>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include <unistd.h>
++
++// Exit status Dolphin reads as "LibreOffice isn't installed".
++static const int ExitNoOffice = 2;
++static const uint32_t MaxRequest = 16384;
++
++static int channelOut = -1;
++static LibreOfficeKit *office = nullptr;
++
++static bool readAll(void *buffer, size_t size)
++{
++    auto *p = static_cast<char *>(buffer);
++    while (size > 0) {
++        const ssize_t n = read(STDIN_FILENO, p, size);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            return false;
++        }
++        p += n;
++        size -= n;
++    }
++    return true;
++}
++
++static bool writeAll(const void *buffer, size_t size)
++{
++    auto *p = static_cast<const char *>(buffer);
++    while (size > 0) {
++        const ssize_t n = write(channelOut, p, size);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            return false;
++        }
++        p += n;
++        size -= n;
++    }
++    return true;
++}
++
++static bool reply(uint32_t status, const std::string &data)
++{
++    const uint32_t size = data.size();
++    return writeAll(&status, sizeof(status)) && writeAll(&size, sizeof(size)) && writeAll(data.data(), size);
++}
++
++static std::string takeError()
++{
++    char *error = office->pClass->getError(office);
++    std::string copy = error && *error ? error : "LibreOffice failed";
++    free(error);
++    return copy;
++}
++
++static bool doExport(const std::string &documentUrl, const std::string &pdfUrl)
++{
++    // LibreOfficeKit never runs macros unless asked to at load time.
++    LibreOfficeKitDocument *document = office->pClass->documentLoad(office, documentUrl.c_str());
++    if (!document) {
++        return reply(1, takeError());
++    }
++    const bool saved = document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", nullptr);
++    document->pClass->destroy(document);
++    return saved ? reply(0, std::string()) : reply(1, "Unable to export the document");
++}
++
++static bool handle(const std::vector<std::string> &args)
++{
++    if (args.size() == 3 && args[0] == "export") {
++        return doExport(args[1], args[2]);
++    }
++    return reply(1, "Bad request");
++}
++
++// The program directory of the LibreOffice that soffice in PATH runs. Wrappers
++// (as on NixOS) keep links to it rather than the real thing, and LibreOffice
++// finds its files from where its libraries really are.
++static std::string officeProgramDir()
++{
++    namespace fs = std::filesystem;
++    const char *path = getenv("PATH");
++    std::string dirs = path ? path : "";
++    size_t start = 0;
++    while (start <= dirs.size()) {
++        const size_t end = std::min(dirs.find(':', start), dirs.size());
++        const fs::path soffice = fs::path(dirs.substr(start, end - start)) / "soffice";
++        start = end + 1;
++
++        std::error_code error;
++        const fs::path program = fs::canonical(soffice, error).parent_path();
++        if (error) {
++            continue;
++        }
++        for (const char *library : {"libsofficeapp.so", "libmergedlo.so"}) {
++            const fs::path real = fs::canonical(program / library, error);
++            if (!error) {
++                return real.parent_path();
++            }
++        }
++    }
++    return std::string();
++}
++
++// LibreOffice marks every document it holds with a .~lock file beside it,
++// which would show up in the folder while it is exported. Only the preview's
++// own profile is touched; it holds nothing else worth keeping.
++static void writeProfileSettings(const std::string &profileDir)
++{
++    const std::filesystem::path userDir = std::filesystem::path(profileDir) / "user";
++    std::error_code error;
++    std::filesystem::create_directories(userDir, error);
++    std::ofstream(userDir / "registrymodifications.xcu")
++        << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++           "<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\"\n"
++           "           xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"\n"
++           "           xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n"
++           "<item oor:path=\"/org.openoffice.Office.Common/Misc\">"
++           "<prop oor:name=\"UseLocking\" oor:op=\"fuse\"><value>false</value></prop></item>\n"
++           "</oor:items>\n";
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 3) {
++        return 1;
++    }
++
++    signal(SIGPIPE, SIG_IGN);
++
++    // LibreOffice prints to stdout now and then; keep it apart from the replies.
++    channelOut = dup(STDOUT_FILENO);
++    dup2(STDERR_FILENO, STDOUT_FILENO);
++
++    const std::string programDir = officeProgramDir();
++    if (programDir.empty()) {
++        _exit(ExitNoOffice);
++    }
++
++    // A profile of our own, or we would fight over the lock with the user's
++    // LibreOffice.
++    writeProfileSettings(argv[1]);
++    // Builds with logging on print warnings by the dozen for each document.
++    setenv("SAL_LOG", "-WARN", 0);
++    office = lok_init_2(programDir.c_str(), argv[2]);
++    if (!office) {
++        _exit(ExitNoOffice);
++    }
++
++    for (;;) {
++        uint32_t size;
++        if (!readAll(&size, sizeof(size)) || size > MaxRequest) {
++            break;
++        }
++        std::string request(size, '\0');
++        if (!readAll(request.data(), size)) {
++            break;
++        }
++
++        std::vector<std::string> args;
++        size_t start = 0;
++        for (size_t end; (end = request.find('\0', start)) != std::string::npos; start = end + 1) {
++            args.push_back(request.substr(start, end - start));
++        }
++        if (!handle(args)) {
++            break;
++        }
++    }
++
++    office->pClass->destroy(office);
++
++    // LibreOffice crashes in its static destructors; skip them.
++    _exit(0);
++}
+diff --git a/src/panels/information/informationpanelcontent.cpp b/src/panels/information/informationpanelcontent.cpp
+index b98d834..0891b3e 100644
+--- a/src/panels/information/informationpanelcontent.cpp
++++ b/src/panels/information/informationpanelcontent.cpp
+@@ -296,17 +296,19 @@ void InformationPanelContent::refreshPreview()
+                 }
+                 // When we don't need it, hide the media widget first to avoid flickering
+                 m_mediaWidget->hide();
+-                if (TextPreviewWidget::canPreview(m_item)) {
++                // First, as RTF documents are text too.
++                if (PdfPreviewWidget::canPreview(m_item)) {
++                    // A PDF, or an office document exported before, opens at
++                    // once, so the switch is not seen.
++                    m_textPreview->clear();
++                    m_textPreview->hide();
++                    m_pdfPreview->showItem(m_item);
++                } else if (TextPreviewWidget::canPreview(m_item)) {
+                     // Keep the text or PDF widget up while the next text
+                     // loads, so that stepping through files doesn't make the
+                     // layout jump.
+                     m_preview->setVisible(!m_textPreview->isVisible() && !m_pdfPreview->isVisible());
+                     m_textPreview->showItem(m_item);
+-                } else if (PdfPreviewWidget::canPreview(m_item)) {
+-                    // Opens at once, so the switch is not seen.
+-                    m_textPreview->clear();
+-                    m_textPreview->hide();
+-                    m_pdfPreview->showItem(m_item);
+                 } else {
+                     m_textPreview->clear();
+                     m_textPreview->hide();
+diff --git a/src/panels/information/officerenderer.cpp b/src/panels/information/officerenderer.cpp
+new file mode 100644
+index 0000000..1dc5547
+--- /dev/null
++++ b/src/panels/information/officerenderer.cpp
+@@ -0,0 +1,292 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "officerenderer.h"
++
++#include "config-dolphin.h"
++
++#include <KFileItem>
++
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDir>
++#include <QFileInfo>
++#include <QMimeDatabase>
++#include <QProcess>
++#include <QStandardPaths>
++#include <QUrl>
++
++#include <cstring>
++
++namespace
++{
++// Matches ExitNoOffice in dolphin-office-preview.cpp.
++const int HelperExitNoOffice = 2;
++
++const int RequestTimeout = 30 * 1000;
++const int IdleTimeout = 60 * 1000;
++const int MaxCrashes = 3;
++const qint64 CacheMaxBytes = 200 * 1024 * 1024;
++const quint32 MaxReplyBytes = 1024 * 1024;
++
++QString cacheDir()
++{
++    return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/office-preview");
++}
++
++// Drops the oldest PDFs until the cache fits its budget again.
++void pruneCache()
++{
++    const QFileInfoList entries = QDir(cacheDir()).entryInfoList({QStringLiteral("*.pdf")}, QDir::Files, QDir::Time | QDir::Reversed);
++    qint64 total = 0;
++    for (const QFileInfo &entry : entries) {
++        total += entry.size();
++    }
++    for (const QFileInfo &entry : entries) {
++        if (total <= CacheMaxBytes) {
++            break;
++        }
++        if (QFile::remove(entry.filePath())) {
++            total -= entry.size();
++        }
++    }
++}
++}
++
++OfficeRenderer::OfficeRenderer()
++    : m_process(nullptr)
++    , m_busy(false)
++    , m_crashes(0)
++    , m_unavailable(false)
++{
++    m_requestTimer.setSingleShot(true);
++    m_requestTimer.setInterval(RequestTimeout);
++    // A document LibreOffice hangs on is treated as a crash.
++    connect(&m_requestTimer, &QTimer::timeout, this, &OfficeRenderer::helperFailed);
++
++    m_idleTimer.setSingleShot(true);
++    m_idleTimer.setInterval(IdleTimeout);
++    connect(&m_idleTimer, &QTimer::timeout, this, &OfficeRenderer::stopHelper);
++}
++
++OfficeRenderer *OfficeRenderer::instance()
++{
++    // Lives as long as Dolphin; the helper behind it comes and goes.
++    static OfficeRenderer *renderer = nullptr;
++    if (!renderer) {
++        renderer = new OfficeRenderer;
++        renderer->setParent(qApp);
++    }
++    return renderer;
++}
++
++bool OfficeRenderer::canRender(const KFileItem &item)
++{
++    // Spreadsheets aren't among them: pages would cut their grid apart.
++    static const QStringList types = {
++        QStringLiteral("application/vnd.oasis.opendocument.text"),
++        QStringLiteral("application/vnd.oasis.opendocument.text-template"),
++        QStringLiteral("application/vnd.oasis.opendocument.presentation"),
++        QStringLiteral("application/vnd.oasis.opendocument.presentation-template"),
++        QStringLiteral("application/vnd.oasis.opendocument.graphics"),
++        QStringLiteral("application/msword"),
++        QStringLiteral("application/vnd.ms-word.document.macroEnabled.12"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
++        QStringLiteral("application/vnd.ms-powerpoint"),
++        QStringLiteral("application/vnd.ms-powerpoint.presentation.macroEnabled.12"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.slideshow"),
++        QStringLiteral("application/rtf"),
++    };
++    if (item.isDir() || item.localPath().isEmpty()) {
++        return false;
++    }
++    const QMimeType mimeType = QMimeDatabase().mimeTypeForName(item.mimetype());
++    for (const QString &type : types) {
++        if (mimeType.inherits(type)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static QString pdfPath(const QString &path)
++{
++    // Keyed on the modification time too, so an edited document is exported
++    // again rather than shown as it was.
++    const QByteArray key = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Md5).toHex();
++    const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
++    return cacheDir() + QLatin1Char('/') + QString::fromLatin1(key) + QLatin1Char('-') + QString::number(mtime) + QStringLiteral(".pdf");
++}
++
++QString OfficeRenderer::cachedPdf(const QString &path)
++{
++    const QString pdf = pdfPath(path);
++    return QFileInfo::exists(pdf) ? pdf : QString();
++}
++
++void OfficeRenderer::requestPdf(const QString &path, QObject *receiver, const std::function<void(const QString &pdf)> &done)
++{
++    m_queue.enqueue({path, pdfPath(path), receiver, done});
++    processNext();
++}
++
++void OfficeRenderer::cancel(QObject *receiver)
++{
++    m_queue.removeIf([receiver](const Request &request) {
++        return request.receiver == receiver;
++    });
++    if (m_busy && m_current.receiver == receiver) {
++        m_current.receiver = nullptr;
++    }
++}
++
++void OfficeRenderer::processNext()
++{
++    // One request at a time: the rest wait for its reply.
++    while (!m_busy && !m_queue.isEmpty()) {
++        const Request request = m_queue.dequeue();
++        if (!request.receiver) {
++            continue;
++        }
++        if (m_unavailable || (!m_process && !startHelper())) {
++            request.done(QString());
++            continue;
++        }
++
++        m_idleTimer.stop();
++        m_current = request;
++        m_busy = true;
++        m_reply.clear();
++
++        // LibreOffice takes URLs, and the PDF is written aside and moved in
++        // place, so a half-written one is never shown.
++        QDir().mkpath(cacheDir());
++        QByteArray message;
++        for (const QByteArray &arg : {QByteArray("export"),
++                                      QUrl::fromLocalFile(request.path).toEncoded(),
++                                      QUrl::fromLocalFile(request.pdf + QStringLiteral(".tmp")).toEncoded()}) {
++            message += arg + '\0';
++        }
++        const quint32 size = message.size();
++        m_process->write(reinterpret_cast<const char *>(&size), sizeof(size));
++        m_process->write(message);
++        m_requestTimer.start();
++    }
++
++    if (!m_busy && m_process) {
++        m_idleTimer.start();
++    }
++}
++
++bool OfficeRenderer::startHelper()
++{
++    const QString profileDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/lo-profile");
++    m_process = new QProcess(this);
++    m_process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
++    connect(m_process, &QProcess::readyReadStandardOutput, this, &OfficeRenderer::readReply);
++    connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
++        if (exitStatus == QProcess::NormalExit && exitCode == HelperExitNoOffice) {
++            m_unavailable = true;
++        }
++        helperFailed();
++    });
++    m_process->start(QStringLiteral(KDE_INSTALL_FULL_LIBEXECDIR "/dolphin-office-preview"),
++                     {profileDir, QUrl::fromLocalFile(profileDir).toString()});
++    if (!m_process->waitForStarted()) {
++        delete m_process;
++        m_process = nullptr;
++        m_unavailable = true;
++        return false;
++    }
++    return true;
++}
++
++void OfficeRenderer::stopHelper()
++{
++    m_idleTimer.stop();
++    m_requestTimer.stop();
++    if (!m_process) {
++        return;
++    }
++
++    // Closing its input is what tells the helper to quit.
++    QProcess *process = m_process;
++    m_process = nullptr;
++    process->disconnect(this);
++    connect(process, &QProcess::finished, process, &QObject::deleteLater);
++    process->closeWriteChannel();
++    QTimer::singleShot(IdleTimeout, process, &QProcess::kill);
++}
++
++void OfficeRenderer::readReply()
++{
++    m_reply += m_process->readAllStandardOutput();
++    if (!m_busy || m_reply.size() < 2 * int(sizeof(quint32))) {
++        return;
++    }
++
++    quint32 status;
++    quint32 size;
++    std::memcpy(&status, m_reply.constData(), sizeof(status));
++    std::memcpy(&size, m_reply.constData() + sizeof(status), sizeof(size));
++    if (size > MaxReplyBytes) {
++        helperFailed();
++        return;
++    }
++    if (m_reply.size() < qsizetype(2 * sizeof(quint32) + size)) {
++        return;
++    }
++
++    m_crashes = 0;
++    finishCurrent(status == 0);
++}
++
++void OfficeRenderer::helperFailed()
++{
++    if (m_process) {
++        QProcess *process = m_process;
++        m_process = nullptr;
++        process->disconnect(this);
++        process->kill();
++        process->deleteLater();
++    }
++    m_idleTimer.stop();
++
++    if (m_busy) {
++        // Some documents crash LibreOffice every time; don't keep feeding it.
++        if (++m_crashes >= MaxCrashes) {
++            m_unavailable = true;
++        }
++        finishCurrent(false);
++    } else {
++        processNext();
++    }
++}
++
++void OfficeRenderer::finishCurrent(bool exported)
++{
++    m_requestTimer.stop();
++    m_busy = false;
++    const Request request = m_current;
++    m_current = Request();
++
++    const QString tmp = request.pdf + QStringLiteral(".tmp");
++    if (exported) {
++        QFile::remove(request.pdf);
++        exported = QFile::rename(tmp, request.pdf);
++        pruneCache();
++    }
++    if (!exported) {
++        QFile::remove(tmp);
++    }
++
++    if (request.receiver) {
++        request.done(exported ? request.pdf : QString());
++    }
++    processNext();
++}
++
++#include "moc_officerenderer.cpp"
+diff --git a/src/panels/information/officerenderer.h b/src/panels/information/officerenderer.h
+new file mode 100644
+index 0000000..a5d2b08
+--- /dev/null
++++ b/src/panels/information/officerenderer.h
+@@ -0,0 +1,78 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef OFFICERENDERER_H
++#define OFFICERENDERER_H
++
++#include <QByteArray>
++#include <QObject>
++#include <QPointer>
++#include <QQueue>
++#include <QTimer>
++
++#include <functional>
++
++class KFileItem;
++class QProcess;
++
++/**
++ * @brief Exports office documents to PDF with LibreOffice, through the
++ * dolphin-office-preview helper.
++ *
++ * The PDFs are cached by path and modification time. The helper is started on
++ * demand, quits when idle and is given up on after repeated crashes or when
++ * LibreOffice isn't installed. One renderer serves every window.
++ */
++class OfficeRenderer : public QObject
++{
++    Q_OBJECT
++
++public:
++    static OfficeRenderer *instance();
++
++    /** Whether item is a local text document, presentation or drawing. */
++    static bool canRender(const KFileItem &item);
++
++    /** The cached PDF of the document at path, or an empty string if there is none yet. */
++    static QString cachedPdf(const QString &path);
++
++    /**
++     * Exports the document at path, and then calls done with its PDF, or with
++     * an empty string when it can't be exported. Not called once receiver is
++     * gone or has cancelled.
++     */
++    void requestPdf(const QString &path, QObject *receiver, const std::function<void(const QString &pdf)> &done);
++
++    /** Drops receiver's requests. One already being exported still lands in the cache. */
++    void cancel(QObject *receiver);
++
++private:
++    struct Request {
++        QString path;
++        QString pdf;
++        QPointer<QObject> receiver;
++        std::function<void(const QString &pdf)> done;
++    };
++
++    OfficeRenderer();
++
++    void processNext();
++    bool startHelper();
++    void stopHelper();
++    void readReply();
++    void helperFailed();
++    void finishCurrent(bool exported);
++
++    QProcess *m_process;
++    QQueue<Request> m_queue;
++    Request m_current;
++    bool m_busy;
++    QByteArray m_reply;
++    QTimer m_requestTimer;
++    QTimer m_idleTimer;
++    int m_crashes;
++    bool m_unavailable;
++};
++
++#endif
+diff --git a/src/panels/information/pdfpreviewwidget.cpp b/src/panels/information/pdfpreviewwidget.cpp
+index 9a1cb28..c7b825e 100644
+--- a/src/panels/information/pdfpreviewwidget.cpp
++++ b/src/panels/information/pdfpreviewwidget.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "pdfpreviewwidget.h"
+ 
++#include "officerenderer.h"
++
+ #include <KActionCollection>
+ #include <KConfigGroup>
+ #include <KFileItem>
+@@ -31,19 +33,43 @@ PdfPreviewWidget::PdfPreviewWidget(QWidget *parent)
+ 
+ PdfPreviewWidget::~PdfPreviewWidget()
+ {
++    OfficeRenderer::instance()->cancel(this);
+     delete m_part;
+ }
+ 
+ bool PdfPreviewWidget::canPreview(const KFileItem &item)
+ {
+-    return !item.isDir() && !item.localPath().isEmpty()
+-        && QMimeDatabase().mimeTypeForName(item.mimetype()).inherits(QStringLiteral("application/pdf"));
++    return OfficeRenderer::canRender(item)
++        || (!item.isDir() && !item.localPath().isEmpty()
++            && QMimeDatabase().mimeTypeForName(item.mimetype()).inherits(QStringLiteral("application/pdf")));
+ }
+ 
+ void PdfPreviewWidget::showItem(const KFileItem &item)
+ {
+     const QString path = item.localPath();
++    if (!OfficeRenderer::canRender(item)) {
++        showPdf(path);
++        return;
++    }
++
++    const QString pdf = OfficeRenderer::cachedPdf(path);
++    if (!pdf.isEmpty()) {
++        showPdf(pdf);
++        return;
++    }
+ 
++    // The thumbnail stands in while LibreOffice exports the document.
++    clear();
++    Q_EMIT failed();
++    OfficeRenderer::instance()->requestPdf(path, this, [this](const QString &pdf) {
++        if (!pdf.isEmpty()) {
++            showPdf(pdf);
++        }
++    });
++}
++
++void PdfPreviewWidget::showPdf(const QString &path)
++{
+     // Okular reports a damaged file in a message box, asks for a missing
+     // password in a dialog and asks before honouring a document that wants
+     // to open full screen; none of that belongs to merely selecting a file.
+@@ -59,6 +85,7 @@ void PdfPreviewWidget::showItem(const KFileItem &item)
+ 
+ void PdfPreviewWidget::clear()
+ {
++    OfficeRenderer::instance()->cancel(this);
+     if (m_part) {
+         m_part->closeUrl();
+     }
+diff --git a/src/panels/information/pdfpreviewwidget.h b/src/panels/information/pdfpreviewwidget.h
+index 3b4f534..b32244c 100644
+--- a/src/panels/information/pdfpreviewwidget.h
++++ b/src/panels/information/pdfpreviewwidget.h
+@@ -19,9 +19,14 @@ class ReadWritePart;
+ /**
+  * @brief Shows a local PDF file, all pages, in an embedded read-only Okular.
+  *
++ * Office documents are shown as the PDF LibreOffice exports from them (see
++ * OfficeRenderer).
++ *
+  * Okular is loaded when the first PDF is shown. Emits loaded() once the document
+- * is shown, or failed() when it cannot be: Okular is not installed, the file is
+- * damaged, or it needs a password or full screen (Okular would ask in a dialog).
++ * is shown, or failed() when it cannot be: Okular or LibreOffice is not
++ * installed, the file is damaged, or it needs a password or full screen (Okular
++ * would ask in a dialog). An office document not exported yet also emits
++ * failed() first, and loaded() once it is.
+  */
+ class PdfPreviewWidget : public QWidget
+ {
+@@ -35,7 +40,7 @@ public:
+ 
+     void showItem(const KFileItem &item);
+ 
+-    /** Closes the shown document. */
++    /** Closes the shown document, and drops an export still waiting. */
+     void clear();
+ 
+     /** Takes the size the thumbnail would, so the metadata below keeps its place. */
+@@ -50,6 +55,7 @@ Q_SIGNALS:
+     void failed();
+ 
+ private:
++    void showPdf(const QString &path);
+     bool loadPart();
+ 
+     QPointer<KParts::ReadWritePart> m_part;

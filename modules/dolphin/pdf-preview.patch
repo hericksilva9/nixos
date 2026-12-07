@@ -191,10 +191,10 @@ index c2e590a..b71247f 100644
      QScrollArea *m_metaDataArea;
 diff --git a/src/panels/information/pdfpreviewwidget.cpp b/src/panels/information/pdfpreviewwidget.cpp
 new file mode 100644
-index 0000000..62bd044
+index 0000000..3b22a3f
 --- /dev/null
 +++ b/src/panels/information/pdfpreviewwidget.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,160 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -212,9 +212,10 @@ index 0000000..62bd044
 +#include <poppler-qt6.h>
 +
 +#include <QKeyEvent>
-+#include <QLayout>
++#include <QBoxLayout>
 +#include <QMimeDatabase>
 +#include <QStyle>
++#include <QToolButton>
 +#include <QVBoxLayout>
 +
 +PdfPreviewWidget::PdfPreviewWidget(QWidget *parent)
@@ -298,14 +299,17 @@ index 0000000..62bd044
 +
 +    // Okular's own settings file would make zooming here change how Okular
 +    // opens files. In this one, the side panel stays closed, the page bar
-+    // shows, pop-up notices stay off and the mouse selects text. (Okular's
-+    // viewer mode has no text selection or copying.)
++    // shows, pop-up notices stay off and the mouse first selects text.
++    // (Okular's viewer mode has no text selection or copying.)
 +    const QString configFileName = QStringLiteral("dolphin-okularpartrc");
 +    const KSharedConfig::Ptr config = KSharedConfig::openConfig(configFileName);
 +    config->group(QStringLiteral("General")).writeEntry("ShowOSD", false);
 +    config->group(QStringLiteral("Main View")).writeEntry("ShowLeftPanel", false);
 +    config->group(QStringLiteral("Main View")).writeEntry("ShowBottomBar", true);
-+    config->group(QStringLiteral("PageView")).writeEntry("MouseMode", QStringLiteral("TextSelect"));
++    KConfigGroup pageView = config->group(QStringLiteral("PageView"));
++    if (!pageView.hasKey("MouseMode")) {
++        pageView.writeEntry("MouseMode", QStringLiteral("TextSelect"));
++    }
 +    config->sync();
 +
 +    const QVariantList args = {QString(QStringLiteral("ConfigFileName=") + configFileName)};
@@ -320,13 +324,31 @@ index 0000000..62bd044
 +    m_part->setReadWrite(false);
 +
 +    // Okular lays its page bar out flush against the page; give it the
-+    // spacing the style puts between widgets.
++    // spacing the style puts between widgets, and the buttons of Okular's
++    // toolbar for browsing and selecting text.
 +    const auto children = m_part->widget()->findChildren<QWidget *>();
 +    for (QWidget *child : children) {
-+        if (child->inherits("MiniBar") && child->parentWidget()->layout()) {
-+            child->parentWidget()->layout()->setContentsMargins(0, style()->pixelMetric(QStyle::PM_LayoutVerticalSpacing), 0, 0);
-+            break;
++        if (!child->inherits("MiniBar")) {
++            continue;
 +        }
++        QWidget *bar = child->parentWidget();
++        if (auto *barLayout = qobject_cast<QBoxLayout *>(bar->layout())) {
++            barLayout->setContentsMargins(0, style()->pixelMetric(QStyle::PM_LayoutVerticalSpacing), 0, 0);
++            int index = 0;
++            int buttonsWidth = 0;
++            for (const QString &name : {QStringLiteral("mouse_drag"), QStringLiteral("mouse_textselect")}) {
++                if (QAction *action = m_part->actionCollection()->action(name)) {
++                    auto *button = new QToolButton(bar);
++                    button->setDefaultAction(action);
++                    button->setAutoRaise(true);
++                    barLayout->insertWidget(index++, button);
++                    buttonsWidth += button->sizeHint().width();
++                }
++            }
++            // The same room on the other side keeps the page number centred.
++            barLayout->addSpacing(buttonsWidth);
++        }
++        break;
 +    }
 +    m_layout->addWidget(m_part->widget());
 +    return true;

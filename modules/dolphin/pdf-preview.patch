@@ -191,10 +191,10 @@ index c2e590a..b71247f 100644
      QScrollArea *m_metaDataArea;
 diff --git a/src/panels/information/pdfpreviewwidget.cpp b/src/panels/information/pdfpreviewwidget.cpp
 new file mode 100644
-index 0000000..bdfd7f0
+index 0000000..62bd044
 --- /dev/null
 +++ b/src/panels/information/pdfpreviewwidget.cpp
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,138 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -212,7 +212,9 @@ index 0000000..bdfd7f0
 +#include <poppler-qt6.h>
 +
 +#include <QKeyEvent>
++#include <QLayout>
 +#include <QMimeDatabase>
++#include <QStyle>
 +#include <QVBoxLayout>
 +
 +PdfPreviewWidget::PdfPreviewWidget(QWidget *parent)
@@ -316,6 +318,16 @@ index 0000000..bdfd7f0
 +
 +    // Read-only, so there are no annotations to be asked to save.
 +    m_part->setReadWrite(false);
++
++    // Okular lays its page bar out flush against the page; give it the
++    // spacing the style puts between widgets.
++    const auto children = m_part->widget()->findChildren<QWidget *>();
++    for (QWidget *child : children) {
++        if (child->inherits("MiniBar") && child->parentWidget()->layout()) {
++            child->parentWidget()->layout()->setContentsMargins(0, style()->pixelMetric(QStyle::PM_LayoutVerticalSpacing), 0, 0);
++            break;
++        }
++    }
 +    m_layout->addWidget(m_part->widget());
 +    return true;
 +}

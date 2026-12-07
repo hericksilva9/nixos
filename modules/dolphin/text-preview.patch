@@ -1,0 +1,421 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 58266d1..da80eee 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,7 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+     Codecs
+     GuiAddons
+     ColorScheme
++    TextEditor
+ )
+ 
+ find_package(KF6UserFeedback ${KF6_MIN_VERSION})
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 319c551..9ac89b9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -430,11 +430,13 @@ if(HAVE_BALOO)
+         panels/information/informationpanelcontent.cpp
+         panels/information/pixmapviewer.cpp
+         panels/information/mediawidget.cpp
++        panels/information/textpreviewwidget.cpp
+         settings/interface/panelsettingspage.cpp
+         panels/information/informationpanel.h
+         panels/information/informationpanelcontent.h
+         panels/information/pixmapviewer.h
+         panels/information/mediawidget.h
++        panels/information/textpreviewwidget.h
+         settings/interface/panelsettingspage.h
+     )
+ 
+@@ -445,6 +447,7 @@ if(HAVE_BALOO)
+     target_link_libraries(dolphinstatic
+         Qt::Multimedia
+         Qt::MultimediaWidgets
++        KF6::TextEditor
+     )
+ endif()
+ 
+diff --git a/src/panels/information/informationpanelcontent.cpp b/src/panels/information/informationpanelcontent.cpp
+index cdd98f5..9eb5a4a 100644
+--- a/src/panels/information/informationpanelcontent.cpp
++++ b/src/panels/information/informationpanelcontent.cpp
+@@ -36,6 +36,7 @@
+ #include "dolphin_informationpanelsettings.h"
+ #include "mediawidget.h"
+ #include "pixmapviewer.h"
++#include "textpreviewwidget.h"
+ 
+ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     : QWidget(parent)
+@@ -44,6 +45,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     , m_outdatedPreviewTimer(nullptr)
+     , m_preview(nullptr)
+     , m_mediaWidget(nullptr)
++    , m_textPreview(nullptr)
+     , m_nameLabel(nullptr)
+     , m_metaDataWidget(nullptr)
+     , m_metaDataArea(nullptr)
+@@ -74,6 +76,21 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     m_mediaWidget->setAutoPlay(InformationPanelSettings::previewsAutoPlay());
+     connect(m_mediaWidget, &MediaWidget::hasVideoChanged, this, &InformationPanelContent::slotHasVideoChanged);
+ 
++    // The thumbnail stands in until the text has loaded, and stays when it
++    // cannot be loaded.
++    m_textPreview = new TextPreviewWidget(parent);
++    m_textPreview->hide();
++    m_textPreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
++    m_textPreview->setMinimumHeight(KIconLoader::SizeEnormous);
++    connect(m_textPreview, &TextPreviewWidget::loaded, this, [this]() {
++        m_preview->hide();
++        m_textPreview->show();
++    });
++    connect(m_textPreview, &TextPreviewWidget::failed, this, [this]() {
++        m_textPreview->hide();
++        m_preview->show();
++    });
++
+     // name
+     m_nameLabel = new QTextEdit(parent);
+     QFont font = m_nameLabel->font();
+@@ -132,6 +149,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+ 
+     layout->addWidget(m_preview);
+     layout->addWidget(m_mediaWidget);
++    layout->addWidget(m_textPreview);
+     layout->addWidget(m_nameLabel);
+     layout->addWidget(new KSeparator());
+     layout->addWidget(m_configureLabel);
+@@ -204,6 +222,8 @@ void InformationPanelContent::refreshPreview()
+         const QUrl itemUrl = m_item.url();
+         const bool isSearchUrl = itemUrl.scheme().contains(QLatin1String("search")) && m_item.localPath().isEmpty();
+         if (isSearchUrl) {
++            m_textPreview->clear();
++            m_textPreview->hide();
+             m_preview->show();
+             m_mediaWidget->hide();
+ 
+@@ -219,6 +239,9 @@ void InformationPanelContent::refreshPreview()
+             bool useMedia = m_isVideo || mimeType.startsWith(QLatin1String("audio/"));
+ 
+             if (useMedia) {
++                m_textPreview->clear();
++                m_textPreview->hide();
++
+                 // change the cursor of the preview
+                 m_preview->setCursor(Qt::PointingHandCursor);
+                 m_preview->installEventFilter(m_mediaWidget);
+@@ -249,7 +272,17 @@ void InformationPanelContent::refreshPreview()
+                 }
+                 // When we don't need it, hide the media widget first to avoid flickering
+                 m_mediaWidget->hide();
+-                m_preview->show();
++                if (TextPreviewWidget::canPreview(m_item)) {
++                    // Keep the text widget up while the next text loads, so
++                    // that stepping through text files doesn't make the
++                    // layout jump.
++                    m_preview->setVisible(!m_textPreview->isVisible());
++                    m_textPreview->showItem(m_item);
++                } else {
++                    m_textPreview->clear();
++                    m_textPreview->hide();
++                    m_preview->show();
++                }
+                 m_preview->removeEventFilter(m_mediaWidget);
+                 m_mediaWidget->clearUrl();
+             }
+@@ -258,6 +291,8 @@ void InformationPanelContent::refreshPreview()
+         m_preview->stopAnimatedImage();
+         m_preview->hide();
+         m_mediaWidget->hide();
++        m_textPreview->clear();
++        m_textPreview->hide();
+     }
+ }
+ 
+@@ -292,6 +327,12 @@ void InformationPanelContent::showItems(const KFileItemList &items)
+ 
+     m_mediaWidget->hide();
+ 
++    if (m_textPreview->isVisible()) {
++        m_textPreview->hide();
++        m_preview->setVisible(InformationPanelSettings::previewsShown());
++    }
++    m_textPreview->clear();
++
+     m_item = KFileItem();
+ }
+ 
+@@ -457,6 +498,7 @@ void InformationPanelContent::adjustWidgetSizes(int width)
+ 
+     // try to increase the preview as large as possible
+     m_preview->setSizeHint(QSize(maxWidth, maxWidth));
++    m_textPreview->setSizeHint(QSize(maxWidth, maxWidth));
+ 
+     // assure that the size of the video player is the same as the preview size
+     m_mediaWidget->setVideoSize(QSize(maxWidth, maxWidth));
+diff --git a/src/panels/information/informationpanelcontent.h b/src/panels/information/informationpanelcontent.h
+index e305edd..c2e590a 100644
+--- a/src/panels/information/informationpanelcontent.h
++++ b/src/panels/information/informationpanelcontent.h
+@@ -18,6 +18,7 @@
+ class KFileItemList;
+ class MediaWidget;
+ class PixmapViewer;
++class TextPreviewWidget;
+ class QPixmap;
+ class QDialogButtonBox;
+ class QString;
+@@ -147,6 +148,7 @@ private:
+ 
+     PixmapViewer *m_preview;
+     MediaWidget *m_mediaWidget;
++    TextPreviewWidget *m_textPreview;
+     QTextEdit *m_nameLabel;
+     Baloo::FileMetaDataWidget *m_metaDataWidget;
+     QScrollArea *m_metaDataArea;
+diff --git a/src/panels/information/textpreviewwidget.cpp b/src/panels/information/textpreviewwidget.cpp
+new file mode 100644
+index 0000000..f096fa5
+--- /dev/null
++++ b/src/panels/information/textpreviewwidget.cpp
+@@ -0,0 +1,161 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "textpreviewwidget.h"
++
++#include <KFileItem>
++#include <KIO/TransferJob>
++#include <KSyntaxHighlighting/Definition>
++#include <KSyntaxHighlighting/Repository>
++#include <KTextEditor/Document>
++#include <KTextEditor/Editor>
++#include <KTextEditor/View>
++
++#include <QMimeDatabase>
++#include <QStringDecoder>
++#include <QVBoxLayout>
++
++namespace
++{
++constexpr qsizetype MaxPreviewBytes = 1024 * 1024;
++}
++
++TextPreviewWidget::TextPreviewWidget(QWidget *parent)
++    : QWidget(parent)
++{
++    m_document = KTextEditor::Editor::instance()->createDocument(this);
++    m_document->setReadWrite(false);
++
++    m_view = m_document->createView(this);
++    m_view->setStatusBarEnabled(false);
++    m_view->setConfigValue(QStringLiteral("icon-bar"), false);
++    m_view->setConfigValue(QStringLiteral("folding-bar"), false);
++    m_view->setConfigValue(QStringLiteral("line-numbers"), false);
++    m_view->setConfigValue(QStringLiteral("modification-markers"), false);
++    // The minimap also makes the scroll bar wide enough for the line range
++    // shown while dragging it; a plain scroll bar cuts that label off.
++    m_view->setConfigValue(QStringLiteral("scrollbar-minimap"), true);
++    m_view->setConfigValue(QStringLiteral("scrollbar-preview"), false);
++    m_view->setConfigValue(QStringLiteral("dynamic-word-wrap"), true);
++    m_view->setConfigValue(QStringLiteral("hide-cursor-if-inactive"), true);
++    m_view->setConfigValue(QStringLiteral("disable-current-line-highlight-if-inactive"), true);
++
++    auto layout = new QVBoxLayout(this);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->addWidget(m_view);
++}
++
++TextPreviewWidget::~TextPreviewWidget()
++{
++    if (m_job) {
++        m_job->kill();
++    }
++}
++
++bool TextPreviewWidget::canPreview(const KFileItem &item)
++{
++    return !item.isDir() && QMimeDatabase().mimeTypeForName(item.mimetype()).inherits(QStringLiteral("text/plain"));
++}
++
++void TextPreviewWidget::showItem(const KFileItem &item)
++{
++    clear();
++
++    m_url = item.targetUrl();
++    m_fileName = item.name();
++    m_mimeType = item.mimetype();
++
++    m_job = KIO::get(m_url, KIO::NoReload, KIO::HideProgressInfo);
++    connect(m_job, &KIO::TransferJob::data, this, &TextPreviewWidget::slotData);
++    connect(m_job, &KJob::result, this, &TextPreviewWidget::slotResult);
++}
++
++void TextPreviewWidget::clear()
++{
++    if (m_job) {
++        m_job->kill();
++    }
++    m_url.clear();
++    m_data.clear();
++
++    m_document->setReadWrite(true);
++    m_document->clear();
++    m_document->setReadWrite(false);
++    m_document->setModified(false);
++}
++
++void TextPreviewWidget::setSizeHint(const QSize &size)
++{
++    m_sizeHint = size;
++    updateGeometry();
++}
++
++QSize TextPreviewWidget::sizeHint() const
++{
++    return m_sizeHint;
++}
++
++void TextPreviewWidget::slotData(KIO::Job *job, const QByteArray &data)
++{
++    Q_UNUSED(job)
++
++    m_data.append(data);
++    if (m_data.size() >= MaxPreviewBytes) {
++        m_data.truncate(MaxPreviewBytes);
++        // Killed quietly: result() is not emitted, so show the text here.
++        m_job->kill();
++        showText();
++    }
++}
++
++void TextPreviewWidget::slotResult(KJob *job)
++{
++    if (job->error()) {
++        m_data.clear();
++        Q_EMIT failed();
++        return;
++    }
++    showText();
++}
++
++void TextPreviewWidget::showText()
++{
++    // A NUL byte means this is not text, whatever the mime type claims.
++    if (m_data.contains('\0')) {
++        m_data.clear();
++        Q_EMIT failed();
++        return;
++    }
++
++    // Stateful decoding keeps a character cut in half at the read limit out
++    // of the result instead of flagging it as an error. Text that is not
++    // UTF-8 is nearly always Windows-1252.
++    QStringDecoder utf8(QStringDecoder::Utf8);
++    QString text = utf8.decode(m_data);
++    if (utf8.hasError()) {
++        QStringDecoder legacy("windows-1252");
++        if (!legacy.isValid()) {
++            legacy = QStringDecoder(QStringDecoder::Latin1);
++        }
++        text = legacy.decode(m_data);
++    }
++    m_data.clear();
++
++    const auto &repository = KTextEditor::Editor::instance()->repository();
++    KSyntaxHighlighting::Definition definition = repository.definitionForFileName(m_fileName);
++    if (!definition.isValid()) {
++        definition = repository.definitionForMimeType(m_mimeType);
++    }
++
++    m_document->setReadWrite(true);
++    m_document->setText(text);
++    m_document->setHighlightingMode(definition.isValid() ? definition.name() : QStringLiteral("None"));
++    m_document->setReadWrite(false);
++    m_document->setModified(false);
++    m_view->setCursorPosition(KTextEditor::Cursor(0, 0));
++
++    Q_EMIT loaded();
++}
++
++#include "moc_textpreviewwidget.cpp"
+diff --git a/src/panels/information/textpreviewwidget.h b/src/panels/information/textpreviewwidget.h
+new file mode 100644
+index 0000000..01cb00f
+--- /dev/null
++++ b/src/panels/information/textpreviewwidget.h
+@@ -0,0 +1,72 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef TEXTPREVIEWWIDGET_H
++#define TEXTPREVIEWWIDGET_H
++
++#include <QPointer>
++#include <QUrl>
++#include <QWidget>
++
++class KFileItem;
++class KJob;
++
++namespace KIO
++{
++class Job;
++class TransferJob;
++}
++
++namespace KTextEditor
++{
++class Document;
++class View;
++}
++
++/**
++ * @brief Shows the start of a text file, read-only, with syntax highlighting.
++ *
++ * At most the first MiB of the file is read. Emits loaded() once the text is
++ * shown, or failed() when the file could not be read or is not text after all.
++ */
++class TextPreviewWidget : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit TextPreviewWidget(QWidget *parent = nullptr);
++    ~TextPreviewWidget() override;
++
++    static bool canPreview(const KFileItem &item);
++
++    void showItem(const KFileItem &item);
++
++    /** Stops any read in progress and drops the shown text. */
++    void clear();
++
++    /** Takes the size the thumbnail would, so the metadata below keeps its place. */
++    void setSizeHint(const QSize &size);
++    QSize sizeHint() const override;
++
++Q_SIGNALS:
++    void loaded();
++    void failed();
++
++private:
++    void slotData(KIO::Job *job, const QByteArray &data);
++    void slotResult(KJob *job);
++    void showText();
++
++    QPointer<KIO::TransferJob> m_job;
++    QUrl m_url;
++    QString m_fileName;
++    QString m_mimeType;
++    QByteArray m_data;
++    QSize m_sizeHint;
++
++    KTextEditor::Document *m_document;
++    KTextEditor::View *m_view;
++};
++
++#endif

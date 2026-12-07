@@ -9,5 +9,6 @@
       ./kde.nix
       ./modules/multimedia.nix
       ./modules/utils.nix
+      ./modules/dolphin
     ];
 }

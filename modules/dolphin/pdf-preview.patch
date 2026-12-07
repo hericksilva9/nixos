@@ -191,10 +191,10 @@ index c2e590a..b71247f 100644
      QScrollArea *m_metaDataArea;
 diff --git a/src/panels/information/pdfpreviewwidget.cpp b/src/panels/information/pdfpreviewwidget.cpp
 new file mode 100644
-index 0000000..3b22a3f
+index 0000000..9a1cb28
 --- /dev/null
 +++ b/src/panels/information/pdfpreviewwidget.cpp
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,170 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -325,7 +325,8 @@ index 0000000..3b22a3f
 +
 +    // Okular lays its page bar out flush against the page; give it the
 +    // spacing the style puts between widgets, and the buttons of Okular's
-+    // toolbar for browsing and selecting text.
++    // toolbar for browsing and selecting text on the left and for zooming
++    // on the right.
 +    const auto children = m_part->widget()->findChildren<QWidget *>();
 +    for (QWidget *child : children) {
 +        if (!child->inherits("MiniBar")) {
@@ -334,19 +335,28 @@ index 0000000..3b22a3f
 +        QWidget *bar = child->parentWidget();
 +        if (auto *barLayout = qobject_cast<QBoxLayout *>(bar->layout())) {
 +            barLayout->setContentsMargins(0, style()->pixelMetric(QStyle::PM_LayoutVerticalSpacing), 0, 0);
-+            int index = 0;
-+            int buttonsWidth = 0;
-+            for (const QString &name : {QStringLiteral("mouse_drag"), QStringLiteral("mouse_textselect")}) {
-+                if (QAction *action = m_part->actionCollection()->action(name)) {
-+                    auto *button = new QToolButton(bar);
-+                    button->setDefaultAction(action);
-+                    button->setAutoRaise(true);
-+                    barLayout->insertWidget(index++, button);
-+                    buttonsWidth += button->sizeHint().width();
++            // Inserts a button for each action at index, and returns their width.
++            const auto addButtons = [this, bar, barLayout](int index, const QStringList &names) {
++                int width = 0;
++                for (const QString &name : names) {
++                    if (QAction *action = m_part->actionCollection()->action(name)) {
++                        auto *button = new QToolButton(bar);
++                        button->setDefaultAction(action);
++                        button->setAutoRaise(true);
++                        barLayout->insertWidget(index < 0 ? -1 : index++, button);
++                        width += button->sizeHint().width();
++                    }
 +                }
++                return width;
++            };
++            const int leftWidth = addButtons(0, {QStringLiteral("mouse_drag"), QStringLiteral("mouse_textselect")});
++            const int rightWidth = addButtons(-1, {QStringLiteral("view_zoom_out"), QStringLiteral("view_zoom_in")});
++            // Room at the edge of the narrower side keeps the page number centred.
++            if (leftWidth > rightWidth) {
++                barLayout->addSpacing(leftWidth - rightWidth);
++            } else if (rightWidth > leftWidth) {
++                barLayout->insertSpacing(0, rightWidth - leftWidth);
 +            }
-+            // The same room on the other side keeps the page number centred.
-+            barLayout->addSpacing(buttonsWidth);
 +        }
 +        break;
 +    }

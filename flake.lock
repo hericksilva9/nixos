@@ -16,9 +16,45 @@
         "type": "github"
       }
     },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1795234589,
+        "narHash": "sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "webapp-manager": "webapp-manager"
+      }
+    },
+    "webapp-manager": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1795434066,
+        "narHash": "sha256-h/9Ng+GPQixoRQYWP/gR0ZAaPJRdnEqhojduJatd9O8=",
+        "owner": "hericksilva9",
+        "repo": "webapp-manager",
+        "rev": "8d18f60f9a5ad7e28e9f71a2d070cbb5507747e2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hericksilva9",
+        "ref": "nix-flake-kde",
+        "repo": "webapp-manager",
+        "type": "github"
       }
     }
   },

@@ -1,0 +1,606 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b90230d..6436d75 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -102,6 +102,9 @@ find_path(LIBREOFFICEKIT_INCLUDE_DIR LibreOfficeKit/LibreOfficeKit.h PATH_SUFFIX
+ # Lays out the PDFs of spreadsheets.
+ find_package(qpdf REQUIRED)
+ 
++# Lists what archives hold.
++find_package(LibArchive REQUIRED)
++
+ find_package(KF6UserFeedback ${KF6_MIN_VERSION})
+ set_package_properties(KF6UserFeedback
+         PROPERTIES TYPE OPTIONAL
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index b6a83e4..9cf5701 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -433,6 +433,7 @@ if(HAVE_BALOO)
+         panels/information/textpreviewwidget.cpp
+         panels/information/pdfpreviewwidget.cpp
+         panels/information/officerenderer.cpp
++        panels/information/archivepreviewwidget.cpp
+         settings/interface/panelsettingspage.cpp
+         panels/information/informationpanel.h
+         panels/information/informationpanelcontent.h
+@@ -441,6 +442,7 @@ if(HAVE_BALOO)
+         panels/information/textpreviewwidget.h
+         panels/information/pdfpreviewwidget.h
+         panels/information/officerenderer.h
++        panels/information/archivepreviewwidget.h
+         settings/interface/panelsettingspage.h
+     )
+ 
+@@ -453,6 +455,7 @@ if(HAVE_BALOO)
+         Qt::MultimediaWidgets
+         KF6::TextEditor
+         Poppler::Qt6
++        LibArchive::LibArchive
+     )
+ 
+     add_executable(dolphin-office-preview panels/information/dolphin-office-preview.cpp)
+diff --git a/src/panels/information/archivepreviewwidget.cpp b/src/panels/information/archivepreviewwidget.cpp
+new file mode 100644
+index 0000000..bc399a0
+--- /dev/null
++++ b/src/panels/information/archivepreviewwidget.cpp
+@@ -0,0 +1,309 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "archivepreviewwidget.h"
++
++#include <KFileItem>
++#include <KFormat>
++#include <KLocalizedString>
++
++#include <QCollator>
++#include <QFile>
++#include <QFutureWatcher>
++#include <QHash>
++#include <QHeaderView>
++#include <QIcon>
++#include <QLabel>
++#include <QMimeDatabase>
++#include <QStandardItemModel>
++#include <QStringDecoder>
++#include <QTreeView>
++#include <QVBoxLayout>
++#include <QtConcurrentRun>
++
++#include <archive.h>
++#include <archive_entry.h>
++
++namespace
++{
++const int MaxEntries = 5000;
++const int IsDirRole = Qt::UserRole;
++
++// Formats whose listing is worth showing. Zip-based documents (odt, docx,
++// epub, jar) have mime types of their own and so stay out.
++const char *const ArchiveTypes[] = {
++    "application/zip",
++    "application/x-7z-compressed",
++    "application/vnd.rar",
++    "application/x-tar",
++    "application/x-compressed-tar",
++    "application/x-bzip-compressed-tar",
++    "application/x-bzip2-compressed-tar",
++    "application/x-xz-compressed-tar",
++    "application/x-lzma-compressed-tar",
++    "application/x-zstd-compressed-tar",
++    "application/x-cpio",
++    "application/x-iso9660-image",
++};
++
++// Folders first, then by name as Dolphin sorts them.
++class EntryItem : public QStandardItem
++{
++public:
++    using QStandardItem::QStandardItem;
++
++    bool operator<(const QStandardItem &other) const override
++    {
++        const bool isDir = data(IsDirRole).toBool();
++        if (isDir != other.data(IsDirRole).toBool()) {
++            return isDir;
++        }
++        static const QCollator collator = [] {
++            QCollator c;
++            c.setNumericMode(true);
++            c.setCaseSensitivity(Qt::CaseInsensitive);
++            return c;
++        }();
++        return collator.compare(text(), other.text()) < 0;
++    }
++};
++
++// The row of the folder at path, made with its parents as needed: zips often
++// leave out the entries for their folders.
++QStandardItem *folderItem(QStandardItem *root, QHash<QString, QStandardItem *> &folders, const QString &path)
++{
++    if (QStandardItem *found = folders.value(path)) {
++        return found;
++    }
++    const int slash = path.lastIndexOf(QLatin1Char('/'));
++    QStandardItem *parent = slash < 0 ? root : folderItem(root, folders, path.left(slash));
++
++    auto *item = new EntryItem(QIcon::fromTheme(QStringLiteral("folder")), path.mid(slash + 1));
++    item->setData(true, IsDirRole);
++    parent->appendRow({item, new QStandardItem});
++    folders.insert(path, item);
++    return item;
++}
++}
++
++struct ArchivePreviewWidget::Listing {
++    struct Entry {
++        QString path;
++        qint64 size;
++        bool isDir;
++    };
++    bool readable = false;
++    QList<Entry> entries;
++    int files = 0;
++    qint64 totalSize = 0;
++    bool truncated = false;
++};
++
++// Reads only the headers, never the data, so even large archives list fast.
++ArchivePreviewWidget::Listing ArchivePreviewWidget::listArchive(const QString &path, const std::shared_ptr<std::atomic_bool> &cancelled)
++{
++    Listing listing;
++    struct archive *a = archive_read_new();
++    archive_read_support_filter_all(a);
++    archive_read_support_format_all(a);
++    if (archive_read_open_filename(a, QFile::encodeName(path).constData(), 64 * 1024) != ARCHIVE_OK) {
++        archive_read_free(a);
++        return listing;
++    }
++
++    struct archive_entry *entry;
++    int result;
++    while ((result = archive_read_next_header(a, &entry)) == ARCHIVE_OK || result == ARCHIVE_WARN) {
++        if (*cancelled) {
++            break;
++        }
++        if (listing.entries.size() >= MaxEntries) {
++            listing.truncated = true;
++            break;
++        }
++
++        QString name;
++        if (const char *utf8 = archive_entry_pathname_utf8(entry)) {
++            name = QString::fromUtf8(utf8);
++        } else if (const char *raw = archive_entry_pathname(entry)) {
++            // Old zips store names in the DOS code page of whatever Windows
++            // made them. Which one isn't recorded, so take CP850, the Western
++            // European one.
++            QStringDecoder utf8Decoder(QStringDecoder::Utf8);
++            name = utf8Decoder.decode(QByteArrayView(raw));
++            if (utf8Decoder.hasError()) {
++                QStringDecoder dos("IBM850");
++                name = dos.isValid() ? dos.decode(QByteArrayView(raw)) : QString::fromLatin1(raw);
++            }
++        } else {
++            continue;
++        }
++
++        const bool isDir = archive_entry_filetype(entry) == AE_IFDIR;
++        const qint64 size = archive_entry_size_is_set(entry) ? archive_entry_size(entry) : 0;
++        listing.entries.append({name, size, isDir});
++        if (!isDir) {
++            ++listing.files;
++            listing.totalSize += size;
++        }
++    }
++    archive_read_free(a);
++
++    // An archive that failed before its first entry (encrypted 7z headers,
++    // say) has nothing worth showing.
++    listing.readable = !listing.entries.isEmpty() || result != ARCHIVE_FATAL;
++    return listing;
++}
++
++ArchivePreviewWidget::ArchivePreviewWidget(QWidget *parent)
++    : QWidget(parent)
++    , m_summary(new QLabel(this))
++    , m_view(new QTreeView(this))
++{
++    m_summary->setWordWrap(true);
++
++    m_view->setHeaderHidden(true);
++    m_view->setUniformRowHeights(true);
++    m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
++    m_view->setTextElideMode(Qt::ElideMiddle);
++    m_view->setModel(new QStandardItemModel(m_view));
++
++    auto layout = new QVBoxLayout(this);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->addWidget(m_summary);
++    layout->addWidget(m_view);
++}
++
++ArchivePreviewWidget::~ArchivePreviewWidget()
++{
++    stop();
++}
++
++bool ArchivePreviewWidget::canPreview(const KFileItem &item)
++{
++    // Exact types, not inherited ones: a docx is a zip too.
++    if (item.isDir() || item.localPath().isEmpty()) {
++        return false;
++    }
++    const QMimeDatabase db;
++    const QString type = db.mimeTypeForName(item.mimetype()).name();
++    for (const char *archiveType : ArchiveTypes) {
++        if (db.mimeTypeForName(QLatin1String(archiveType)).name() == type) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void ArchivePreviewWidget::showItem(const KFileItem &item)
++{
++    clear();
++
++    const auto cancelled = std::make_shared<std::atomic_bool>(false);
++    m_cancelled = cancelled;
++    auto *watcher = new QFutureWatcher<Listing>(this);
++    connect(watcher, &QFutureWatcher<Listing>::finished, this, [this, watcher, cancelled]() {
++        watcher->deleteLater();
++        if (*cancelled) {
++            return;
++        }
++        m_cancelled.reset();
++        showListing(watcher->result());
++    });
++    watcher->setFuture(QtConcurrent::run(listArchive, item.localPath(), cancelled));
++}
++
++void ArchivePreviewWidget::stop()
++{
++    if (m_cancelled) {
++        *m_cancelled = true;
++        m_cancelled.reset();
++    }
++}
++
++void ArchivePreviewWidget::clear()
++{
++    stop();
++    m_summary->clear();
++    static_cast<QStandardItemModel *>(m_view->model())->clear();
++}
++
++void ArchivePreviewWidget::setSizeHint(const QSize &size)
++{
++    m_sizeHint = size;
++    updateGeometry();
++}
++
++QSize ArchivePreviewWidget::sizeHint() const
++{
++    return m_sizeHint;
++}
++
++void ArchivePreviewWidget::showListing(const Listing &listing)
++{
++    if (!listing.readable) {
++        Q_EMIT failed();
++        return;
++    }
++
++    // Built apart and swapped in, which beats updating the view per row.
++    auto *model = new QStandardItemModel(m_view);
++    QStandardItem *root = model->invisibleRootItem();
++    QHash<QString, QStandardItem *> folders;
++    QHash<QString, QIcon> icons;
++    const QMimeDatabase db;
++    const KFormat format;
++
++    for (const Listing::Entry &entry : listing.entries) {
++        // "./a/b/", "/a/b" and "a/b" all name the same thing.
++        QStringView path(entry.path);
++        while (path.startsWith(QLatin1String("./")) || path.startsWith(QLatin1Char('/'))) {
++            path = path.mid(path.startsWith(QLatin1Char('/')) ? 1 : 2);
++        }
++        while (path.endsWith(QLatin1Char('/'))) {
++            path.chop(1);
++        }
++        if (path.isEmpty() || path == QLatin1String(".")) {
++            continue;
++        }
++
++        const QString clean = path.toString();
++        if (entry.isDir) {
++            folderItem(root, folders, clean);
++            continue;
++        }
++
++        const int slash = clean.lastIndexOf(QLatin1Char('/'));
++        QStandardItem *parent = slash < 0 ? root : folderItem(root, folders, clean.left(slash));
++        const QString name = clean.mid(slash + 1);
++
++        const QMimeType type = db.mimeTypeForFile(name, QMimeDatabase::MatchExtension);
++        auto icon = icons.find(type.name());
++        if (icon == icons.end()) {
++            icon = icons.insert(type.name(), QIcon::fromTheme(type.iconName(), QIcon::fromTheme(type.genericIconName())));
++        }
++
++        auto *size = new QStandardItem(format.formatByteSize(entry.size));
++        size->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
++        parent->appendRow({new EntryItem(*icon, name), size});
++    }
++
++    // Sorting once at the end beats keeping the order on every insert.
++    model->sort(0);
++
++    QAbstractItemModel *old = m_view->model();
++    m_view->setModel(model);
++    delete old;
++    m_view->header()->setStretchLastSection(false);
++    m_view->header()->setSectionResizeMode(0, QHeaderView::Stretch);
++    m_view->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
++
++    const QString size = format.formatByteSize(listing.totalSize);
++    m_summary->setText(listing.truncated ? i18ncp("@info", "More than %1 file, %2 uncompressed", "More than %1 files, %2 uncompressed", listing.files, size)
++                                         : i18ncp("@info", "%1 file, %2 uncompressed", "%1 files, %2 uncompressed", listing.files, size));
++
++    Q_EMIT loaded();
++}
++
++#include "moc_archivepreviewwidget.cpp"
+diff --git a/src/panels/information/archivepreviewwidget.h b/src/panels/information/archivepreviewwidget.h
+new file mode 100644
+index 0000000..ebc1c4f
+--- /dev/null
++++ b/src/panels/information/archivepreviewwidget.h
+@@ -0,0 +1,62 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef ARCHIVEPREVIEWWIDGET_H
++#define ARCHIVEPREVIEWWIDGET_H
++
++#include <QWidget>
++
++#include <atomic>
++#include <memory>
++
++class KFileItem;
++class QLabel;
++class QTreeView;
++
++/**
++ * @brief Lists what a local archive (zip, 7z, rar, tar, iso...) holds, as a
++ * tree of folders and files with their sizes.
++ *
++ * Only the headers are read, in a worker thread, and at most a few thousand
++ * entries. Emits loaded() once the list is shown, or failed() when the
++ * archive could not be read.
++ */
++class ArchivePreviewWidget : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit ArchivePreviewWidget(QWidget *parent = nullptr);
++    ~ArchivePreviewWidget() override;
++
++    static bool canPreview(const KFileItem &item);
++
++    void showItem(const KFileItem &item);
++
++    /** Stops any listing in progress, keeping the shown list. */
++    void stop();
++
++    /** Stops any listing in progress and drops the shown list. */
++    void clear();
++
++    /** Takes the size the thumbnail would, so the metadata below keeps its place. */
++    void setSizeHint(const QSize &size);
++    QSize sizeHint() const override;
++
++Q_SIGNALS:
++    void loaded();
++    void failed();
++
++private:
++    struct Listing;
++    static Listing listArchive(const QString &path, const std::shared_ptr<std::atomic_bool> &cancelled);
++    void showListing(const Listing &listing);
++
++    QLabel *m_summary;
++    QTreeView *m_view;
++    std::shared_ptr<std::atomic_bool> m_cancelled;
++    QSize m_sizeHint;
++};
++
++#endif
+diff --git a/src/panels/information/informationpanelcontent.cpp b/src/panels/information/informationpanelcontent.cpp
+index 0891b3e..5c37b2c 100644
+--- a/src/panels/information/informationpanelcontent.cpp
++++ b/src/panels/information/informationpanelcontent.cpp
+@@ -33,6 +33,7 @@
+ #include <QTimer>
+ #include <QVBoxLayout>
+ 
++#include "archivepreviewwidget.h"
+ #include "dolphin_informationpanelsettings.h"
+ #include "mediawidget.h"
+ #include "pdfpreviewwidget.h"
+@@ -48,6 +49,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     , m_mediaWidget(nullptr)
+     , m_textPreview(nullptr)
+     , m_pdfPreview(nullptr)
++    , m_archivePreview(nullptr)
+     , m_nameLabel(nullptr)
+     , m_metaDataWidget(nullptr)
+     , m_metaDataArea(nullptr)
+@@ -88,12 +90,16 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+         m_preview->hide();
+         m_pdfPreview->clear();
+         m_pdfPreview->hide();
++        m_archivePreview->clear();
++        m_archivePreview->hide();
+         m_textPreview->show();
+     });
+     connect(m_textPreview, &TextPreviewWidget::failed, this, [this]() {
+         m_textPreview->hide();
+         m_pdfPreview->clear();
+         m_pdfPreview->hide();
++        m_archivePreview->clear();
++        m_archivePreview->hide();
+         m_preview->show();
+     });
+ 
+@@ -110,6 +116,29 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+         m_preview->show();
+     });
+ 
++    // Like the text, the list replaces whatever preview was up only once it is
++    // ready.
++    m_archivePreview = new ArchivePreviewWidget(parent);
++    m_archivePreview->hide();
++    m_archivePreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
++    m_archivePreview->setMinimumHeight(KIconLoader::SizeEnormous);
++    connect(m_archivePreview, &ArchivePreviewWidget::loaded, this, [this]() {
++        m_preview->hide();
++        m_textPreview->clear();
++        m_textPreview->hide();
++        m_pdfPreview->clear();
++        m_pdfPreview->hide();
++        m_archivePreview->show();
++    });
++    connect(m_archivePreview, &ArchivePreviewWidget::failed, this, [this]() {
++        m_archivePreview->hide();
++        m_textPreview->clear();
++        m_textPreview->hide();
++        m_pdfPreview->clear();
++        m_pdfPreview->hide();
++        m_preview->show();
++    });
++
+     // name
+     m_nameLabel = new QTextEdit(parent);
+     QFont font = m_nameLabel->font();
+@@ -170,6 +199,7 @@ InformationPanelContent::InformationPanelContent(QWidget *parent)
+     layout->addWidget(m_mediaWidget);
+     layout->addWidget(m_textPreview);
+     layout->addWidget(m_pdfPreview);
++    layout->addWidget(m_archivePreview);
+     layout->addWidget(m_nameLabel);
+     layout->addWidget(new KSeparator());
+     layout->addWidget(m_configureLabel);
+@@ -246,6 +276,8 @@ void InformationPanelContent::refreshPreview()
+             m_textPreview->hide();
+             m_pdfPreview->clear();
+             m_pdfPreview->hide();
++            m_archivePreview->clear();
++            m_archivePreview->hide();
+             m_preview->show();
+             m_mediaWidget->hide();
+ 
+@@ -265,6 +297,8 @@ void InformationPanelContent::refreshPreview()
+                 m_textPreview->hide();
+                 m_pdfPreview->clear();
+                 m_pdfPreview->hide();
++                m_archivePreview->clear();
++                m_archivePreview->hide();
+ 
+                 // change the cursor of the preview
+                 m_preview->setCursor(Qt::PointingHandCursor);
+@@ -302,18 +336,27 @@ void InformationPanelContent::refreshPreview()
+                     // once, so the switch is not seen.
+                     m_textPreview->clear();
+                     m_textPreview->hide();
++                    m_archivePreview->clear();
++                    m_archivePreview->hide();
+                     m_pdfPreview->showItem(m_item);
+-                } else if (TextPreviewWidget::canPreview(m_item)) {
+-                    // Keep the text or PDF widget up while the next text
+-                    // loads, so that stepping through files doesn't make the
+-                    // layout jump.
+-                    m_preview->setVisible(!m_textPreview->isVisible() && !m_pdfPreview->isVisible());
+-                    m_textPreview->showItem(m_item);
++                } else if (TextPreviewWidget::canPreview(m_item) || ArchivePreviewWidget::canPreview(m_item)) {
++                    // Keep the text, PDF or archive widget up while the next
++                    // text or listing loads, so that stepping through files
++                    // doesn't make the layout jump.
++                    m_preview->setVisible(!m_textPreview->isVisible() && !m_pdfPreview->isVisible() && !m_archivePreview->isVisible());
++                    if (ArchivePreviewWidget::canPreview(m_item)) {
++                        m_archivePreview->showItem(m_item);
++                    } else {
++                        m_archivePreview->stop();
++                        m_textPreview->showItem(m_item);
++                    }
+                 } else {
+                     m_textPreview->clear();
+                     m_textPreview->hide();
+                     m_pdfPreview->clear();
+                     m_pdfPreview->hide();
++                    m_archivePreview->clear();
++                    m_archivePreview->hide();
+                     m_preview->show();
+                 }
+                 m_preview->removeEventFilter(m_mediaWidget);
+@@ -328,6 +371,8 @@ void InformationPanelContent::refreshPreview()
+         m_textPreview->hide();
+         m_pdfPreview->clear();
+         m_pdfPreview->hide();
++        m_archivePreview->clear();
++        m_archivePreview->hide();
+     }
+ }
+ 
+@@ -362,13 +407,15 @@ void InformationPanelContent::showItems(const KFileItemList &items)
+ 
+     m_mediaWidget->hide();
+ 
+-    if (m_textPreview->isVisible() || m_pdfPreview->isVisible()) {
++    if (m_textPreview->isVisible() || m_pdfPreview->isVisible() || m_archivePreview->isVisible()) {
+         m_textPreview->hide();
+         m_pdfPreview->hide();
++        m_archivePreview->hide();
+         m_preview->setVisible(InformationPanelSettings::previewsShown());
+     }
+     m_textPreview->clear();
+     m_pdfPreview->clear();
++    m_archivePreview->clear();
+ 
+     m_item = KFileItem();
+ }
+@@ -537,6 +584,7 @@ void InformationPanelContent::adjustWidgetSizes(int width)
+     m_preview->setSizeHint(QSize(maxWidth, maxWidth));
+     m_textPreview->setSizeHint(QSize(maxWidth, maxWidth));
+     m_pdfPreview->setSizeHint(QSize(maxWidth, maxWidth));
++    m_archivePreview->setSizeHint(QSize(maxWidth, maxWidth));
+ 
+     // assure that the size of the video player is the same as the preview size
+     m_mediaWidget->setVideoSize(QSize(maxWidth, maxWidth));
+diff --git a/src/panels/information/informationpanelcontent.h b/src/panels/information/informationpanelcontent.h
+index b71247f..29db634 100644
+--- a/src/panels/information/informationpanelcontent.h
++++ b/src/panels/information/informationpanelcontent.h
+@@ -17,6 +17,7 @@
+ 
+ class KFileItemList;
+ class MediaWidget;
++class ArchivePreviewWidget;
+ class PdfPreviewWidget;
+ class PixmapViewer;
+ class TextPreviewWidget;
+@@ -151,6 +152,7 @@ private:
+     MediaWidget *m_mediaWidget;
+     TextPreviewWidget *m_textPreview;
+     PdfPreviewWidget *m_pdfPreview;
++    ArchivePreviewWidget *m_archivePreview;
+     QTextEdit *m_nameLabel;
+     Baloo::FileMetaDataWidget *m_metaDataWidget;
+     QScrollArea *m_metaDataArea;

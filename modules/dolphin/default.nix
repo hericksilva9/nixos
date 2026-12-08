@@ -1,7 +1,7 @@
 { ... }:
 
 {
-  # Dolphin with full text, PDF and office document previews in the Information Panel (F11).
+  # Dolphin with full text, PDF, office document and archive previews in the Information Panel (F11).
   # The PDF preview embeds Okular's viewer, so it shows only where Okular is installed.
   # Office documents are exported to PDF by the LibreOffice found in PATH, at runtime;
   # only its LibreOfficeKit headers are needed to build.
@@ -14,11 +14,13 @@
             ./pdf-preview.patch
             ./office-preview.patch
             ./sheet-preview.patch
+            ./archive-preview.patch
           ];
           buildInputs = (old.buildInputs or [ ]) ++ [
             kfinal.ktexteditor
             kfinal.poppler
             final.qpdf
+            final.libarchive
           ];
           # A flag rather than a build input, which the wrapper would put in
           # XDG_DATA_DIRS and so keep LibreOffice in Dolphin's closure.

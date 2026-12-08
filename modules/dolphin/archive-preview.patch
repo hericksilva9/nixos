@@ -12,6 +12,23 @@ index b90230d..6436d75 100644
  find_package(KF6UserFeedback ${KF6_MIN_VERSION})
  set_package_properties(KF6UserFeedback
          PROPERTIES TYPE OPTIONAL
+diff --git a/po/pt_BR/dolphin.po b/po/pt_BR/dolphin.po
+index 9a3803c..afd0b36 100644
+--- a/po/pt_BR/dolphin.po
++++ b/po/pt_BR/dolphin.po
+@@ -7107,6 +7107,12 @@ msgctxt "@action:intoolbar"
+ msgid "Zoom"
+ msgstr "Zoom"
+ 
++#: panels/information/archivepreviewwidget.cpp
++#, kde-format
++msgctxt "@info:status %1 is the summary of the items listed"
++msgid "%1, and more not listed"
++msgstr "%1 e mais itens não listados"
++
+ #~ msgid "Use tab for switching between right and left view"
+ #~ msgstr "Use Tab para alternar entre divisão direita e esquerda"
+ 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index b6a83e4..9cf5701 100644
 --- a/src/CMakeLists.txt
@@ -42,10 +59,10 @@ index b6a83e4..9cf5701 100644
      add_executable(dolphin-office-preview panels/information/dolphin-office-preview.cpp)
 diff --git a/src/panels/information/archivepreviewwidget.cpp b/src/panels/information/archivepreviewwidget.cpp
 new file mode 100644
-index 0000000..bc399a0
+index 0000000..423dc95
 --- /dev/null
 +++ b/src/panels/information/archivepreviewwidget.cpp
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,326 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -347,9 +364,26 @@ index 0000000..bc399a0
 +    m_view->header()->setSectionResizeMode(0, QHeaderView::Stretch);
 +    m_view->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
 +
-+    const QString size = format.formatByteSize(listing.totalSize);
-+    m_summary->setText(listing.truncated ? i18ncp("@info", "More than %1 file, %2 uncompressed", "More than %1 files, %2 uncompressed", listing.files, size)
-+                                         : i18ncp("@info", "%1 file, %2 uncompressed", "%1 files, %2 uncompressed", listing.files, size));
++    // Worded as Dolphin's status bar words a folder, so its translations
++    // serve here too. Folders the archive leaves out but its paths imply
++    // count as well.
++    const int folderCount = folders.size();
++    const QString foldersText = i18ncp("@info:status", "1 folder", "%1 folders", folderCount);
++    const QString filesText = i18ncp("@info:status", "1 file", "%1 files", listing.files);
++    QString summary;
++    if (listing.files > 0 && folderCount > 0) {
++        summary = i18nc("@info:status folders, files (size)", "%1, %2 (%3)", foldersText, filesText, format.formatByteSize(listing.totalSize));
++    } else if (listing.files > 0) {
++        summary = i18nc("@info:status files (size)", "%1 (%2)", filesText, format.formatByteSize(listing.totalSize));
++    } else if (folderCount > 0) {
++        summary = foldersText;
++    } else {
++        summary = i18nc("@info:status", "0 folders, 0 files");
++    }
++    if (listing.truncated) {
++        summary = i18nc("@info:status %1 is the summary of the items listed", "%1, and more not listed", summary);
++    }
++    m_summary->setText(summary);
 +
 +    Q_EMIT loaded();
 +}

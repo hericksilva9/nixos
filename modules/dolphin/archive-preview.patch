@@ -13,10 +13,10 @@ index b90230d..6436d75 100644
  set_package_properties(KF6UserFeedback
          PROPERTIES TYPE OPTIONAL
 diff --git a/po/pt_BR/dolphin.po b/po/pt_BR/dolphin.po
-index 9a3803c..afd0b36 100644
+index 9a3803c..42fcfab 100644
 --- a/po/pt_BR/dolphin.po
 +++ b/po/pt_BR/dolphin.po
-@@ -7107,6 +7107,12 @@ msgctxt "@action:intoolbar"
+@@ -7107,6 +7107,18 @@ msgctxt "@action:intoolbar"
  msgid "Zoom"
  msgstr "Zoom"
  
@@ -25,6 +25,12 @@ index 9a3803c..afd0b36 100644
 +msgctxt "@info:status %1 is the summary of the items listed"
 +msgid "%1, and more not listed"
 +msgstr "%1 e mais itens não listados"
++
++#: panels/information/archivepreviewwidget.cpp
++#, kde-format
++msgctxt "@item:intable the archive holds more items than are listed"
++msgid "More items not listed"
++msgstr "Mais itens não listados"
 +
  #~ msgid "Use tab for switching between right and left view"
  #~ msgstr "Use Tab para alternar entre divisão direita e esquerda"
@@ -59,10 +65,10 @@ index b6a83e4..9cf5701 100644
      add_executable(dolphin-office-preview panels/information/dolphin-office-preview.cpp)
 diff --git a/src/panels/information/archivepreviewwidget.cpp b/src/panels/information/archivepreviewwidget.cpp
 new file mode 100644
-index 0000000..423dc95
+index 0000000..aa9967c
 --- /dev/null
 +++ b/src/panels/information/archivepreviewwidget.cpp
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,337 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -356,6 +362,17 @@ index 0000000..423dc95
 +
 +    // Sorting once at the end beats keeping the order on every insert.
 +    model->sort(0);
++
++    // Entries come in the archive's order, not by name, so the ones left out
++    // may belong anywhere in the tree; the list says so at its end.
++    if (listing.truncated) {
++        auto *more = new QStandardItem(i18nc("@item:intable the archive holds more items than are listed", "More items not listed"));
++        QFont font = more->font();
++        font.setItalic(true);
++        more->setFont(font);
++        more->setEnabled(false);
++        root->appendRow({more, new QStandardItem});
++    }
 +
 +    QAbstractItemModel *old = m_view->model();
 +    m_view->setModel(model);

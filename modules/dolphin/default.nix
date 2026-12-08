@@ -18,6 +18,7 @@
           buildInputs = (old.buildInputs or [ ]) ++ [
             kfinal.ktexteditor
             kfinal.poppler
+            final.qpdf
           ];
           # A flag rather than a build input, which the wrapper would put in
           # XDG_DATA_DIRS and so keep LibreOffice in Dolphin's closure.

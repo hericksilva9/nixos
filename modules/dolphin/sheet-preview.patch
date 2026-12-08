@@ -1,35 +1,206 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d9543d5..b90230d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,6 +99,9 @@ find_package(Poppler REQUIRED COMPONENTS Qt6)
+ # Only the LibreOfficeKit headers; LibreOffice itself is loaded at runtime.
+ find_path(LIBREOFFICEKIT_INCLUDE_DIR LibreOfficeKit/LibreOfficeKit.h PATH_SUFFIXES libreoffice REQUIRED)
+ 
++# Lays out the PDFs of spreadsheets.
++find_package(qpdf REQUIRED)
++
+ find_package(KF6UserFeedback ${KF6_MIN_VERSION})
+ set_package_properties(KF6UserFeedback
+         PROPERTIES TYPE OPTIONAL
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 47781f6..b6a83e4 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -457,7 +457,9 @@ if(HAVE_BALOO)
+ 
+     add_executable(dolphin-office-preview panels/information/dolphin-office-preview.cpp)
+     target_include_directories(dolphin-office-preview PRIVATE ${LIBREOFFICEKIT_INCLUDE_DIR})
+-    target_link_libraries(dolphin-office-preview ${CMAKE_DL_LIBS})
++    target_link_libraries(dolphin-office-preview ${CMAKE_DL_LIBS} qpdf::libqpdf)
++    # qpdf reports errors by throwing.
++    kde_target_enable_exceptions(dolphin-office-preview PRIVATE)
+     install(TARGETS dolphin-office-preview DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+ endif()
+ 
 diff --git a/src/panels/information/dolphin-office-preview.cpp b/src/panels/information/dolphin-office-preview.cpp
-index fb52303..a881d54 100644
+index fb52303..5ac8cb1 100644
 --- a/src/panels/information/dolphin-office-preview.cpp
 +++ b/src/panels/information/dolphin-office-preview.cpp
-@@ -37,6 +37,8 @@
- // Exit status Dolphin reads as "LibreOffice isn't installed".
- static const int ExitNoOffice = 2;
- static const uint32_t MaxRequest = 16384;
-+// LOK_DOCTYPE_SPREADSHEET, which only the unstable API declares.
-+static const int DocTypeSpreadsheet = 1;
+@@ -15,13 +15,24 @@
+  * (0 for success), a uint32 length and that many bytes: empty, or an error
+  * message.
+  *
+- *   export <document url> <pdf url>    the document saved as pdf
++ *   export <document url> <pdf url>    the document saved as pdf; a
++ *                                      spreadsheet gets a page per sheet
+  *
+  * End of file on stdin means Dolphin is gone. */
  
- static int channelOut = -1;
- static LibreOfficeKit *office = nullptr;
-@@ -96,7 +98,12 @@ static bool doExport(const std::string &documentUrl, const std::string &pdfUrl)
++// For the names of a spreadsheet's sheets.
++#define LOK_USE_UNSTABLE_API
+ #include <LibreOfficeKit/LibreOfficeKit.h>
++#include <LibreOfficeKit/LibreOfficeKitEnums.h>
+ #include <LibreOfficeKit/LibreOfficeKitInit.h>
+ 
++#include <qpdf/QPDF.hh>
++#include <qpdf/QPDFPageDocumentHelper.hh>
++#include <qpdf/QPDFPageObjectHelper.hh>
++#include <qpdf/QPDFWriter.hh>
++#include <qpdf/QUtil.hh>
++
++#include <algorithm>
+ #include <cerrno>
+ #include <csignal>
+ #include <cstdint>
+@@ -89,6 +100,117 @@ static std::string takeError()
+     return copy;
+ }
+ 
++// The file a file:// URL from Dolphin names.
++static std::string urlToPath(const std::string &url)
++{
++    std::string path;
++    for (size_t i = std::strlen("file://"); i < url.size(); ++i) {
++        if (url[i] == '%' && i + 2 < url.size()) {
++            path += static_cast<char>(std::strtol(url.substr(i + 1, 2).c_str(), nullptr, 16));
++            i += 2;
++        } else {
++            path += url[i];
++        }
++    }
++    return path;
++}
++
++// Gives each sheet's page at least the size of A4 paper, so a sheet with
++// little on it isn't blown up to the panel's width, and an empty one still
++// shows as a page. The sheet keeps to the top left corner, inside a margin.
++// With a page per name, each also gets its sheet's name above it and as its
++// page label, which Okular shows in place of the page number.
++static void layOutSheets(const std::string &in, const std::string &out, const std::vector<std::string> &names)
++{
++    const double A4Width = 595;
++    const double A4Height = 842;
++    const double TitleHeight = 24;
++    const double Margin = 28;
++
++    QPDF pdf;
++    pdf.setSuppressWarnings(true);
++    pdf.processFile(in.c_str());
++    std::vector<QPDFPageObjectHelper> pages = QPDFPageDocumentHelper(pdf).getAllPages();
++    const bool named = pages.size() == names.size();
++
++    // A standard font, so nothing needs embedding; it covers Latin-1 only.
++    QPDFObjectHandle font = pdf.makeIndirectObject(
++        QPDFObjectHandle::parse("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"));
++    QPDFObjectHandle labels = QPDFObjectHandle::newArray();
++
++    for (size_t i = 0; i < pages.size(); ++i) {
++        QPDFPageObjectHelper &page = pages[i];
++        const QPDFObjectHandle::Rectangle box = page.getMediaBox(true).getArrayAsRectangle();
++        const double left = box.llx - Margin;
++        const double top = box.ury + (named ? TitleHeight : 0) + Margin;
++        const double width = std::max(box.urx + Margin - left, A4Width);
++        const double height = std::max(top - (box.lly - Margin), A4Height);
++        page.getObjectHandle().replaceKey("/MediaBox",
++                                          QPDFObjectHandle::newArray(QPDFObjectHandle::Rectangle(left, top - height, left + width, top)));
++        page.getObjectHandle().removeKey("/CropBox");
++        if (!named) {
++            continue;
++        }
++
++        QPDFObjectHandle resources = page.getAttribute("/Resources", true);
++        if (!resources.hasKey("/Font")) {
++            resources.replaceKey("/Font", QPDFObjectHandle::newDictionary());
++        }
++        resources.getKey("/Font").replaceKey("/DolphinSheetName", font);
++
++        // The sheet's drawing is wrapped so whatever state it leaves behind
++        // doesn't reach the name.
++        const std::string name = QPDFObjectHandle::newString(QUtil::utf8_to_win_ansi(names[i], '?')).unparse();
++        page.addPageContents(QPDFObjectHandle::newStream(&pdf, "q\n"), true);
++        page.addPageContents(QPDFObjectHandle::newStream(&pdf,
++                                                         "Q\nq 0.3 g BT /DolphinSheetName 12 Tf " + QUtil::double_to_string(box.llx) + " "
++                                                             + QUtil::double_to_string(box.ury + 8) + " Td " + name + " Tj ET Q\n"),
++                             false);
++
++        QPDFObjectHandle label = QPDFObjectHandle::newDictionary();
++        label.replaceKey("/P", QPDFObjectHandle::newUnicodeString(names[i]));
++        labels.appendItem(QPDFObjectHandle::newInteger(i));
++        labels.appendItem(label);
++    }
++
++    if (named) {
++        QPDFObjectHandle pageLabels = QPDFObjectHandle::newDictionary();
++        pageLabels.replaceKey("/Nums", labels);
++        pdf.getRoot().replaceKey("/PageLabels", pageLabels);
++    }
++
++    QPDFWriter writer(pdf, out.c_str());
++    writer.write();
++}
++
++static bool exportSheets(LibreOfficeKitDocument *document, const std::string &pdfUrl)
++{
++    // Every sheet, hidden ones too, becomes a single page as big as its
++    // content, rather than being cut into printed pages.
++    std::vector<std::string> names;
++    for (int i = 0; i < document->pClass->getParts(document); ++i) {
++        char *name = document->pClass->getPartName(document, i);
++        names.push_back(name ? name : "");
++        free(name);
++    }
++    const std::string sheetsUrl = pdfUrl + ".sheets";
++    if (!document->pClass->saveAs(document, sheetsUrl.c_str(), "pdf", "{\"SinglePageSheets\":{\"type\":\"boolean\",\"value\":\"true\"}}")) {
++        return false;
++    }
++
++    const std::string sheets = urlToPath(sheetsUrl);
++    const std::string pdf = urlToPath(pdfUrl);
++    std::error_code error;
++    try {
++        layOutSheets(sheets, pdf, names);
++    } catch (const std::exception &) {
++        // Shown as LibreOffice made it, then.
++        std::filesystem::rename(sheets, pdf, error);
++    }
++    std::filesystem::remove(sheets, error);
++    return true;
++}
++
+ static bool doExport(const std::string &documentUrl, const std::string &pdfUrl)
+ {
+     // LibreOfficeKit never runs macros unless asked to at load time.
+@@ -96,7 +218,9 @@ static bool doExport(const std::string &documentUrl, const std::string &pdfUrl)
      if (!document) {
          return reply(1, takeError());
      }
 -    const bool saved = document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", nullptr);
-+    // A sheet becomes a single page as big as its content, rather than being
-+    // cut into printed pages.
-+    const char *options = document->pClass->getDocumentType(document) == DocTypeSpreadsheet
-+        ? "{\"SinglePageSheets\":{\"type\":\"boolean\",\"value\":\"true\"}}"
-+        : nullptr;
-+    const bool saved = document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", options);
++    const bool saved = document->pClass->getDocumentType(document) == LOK_DOCTYPE_SPREADSHEET
++        ? exportSheets(document, pdfUrl)
++        : document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", nullptr);
      document->pClass->destroy(document);
      return saved ? reply(0, std::string()) : reply(1, "Unable to export the document");
  }
 diff --git a/src/panels/information/officerenderer.cpp b/src/panels/information/officerenderer.cpp
-index 1dc5547..857a1f9 100644
+index 1dc5547..47b02ad 100644
 --- a/src/panels/information/officerenderer.cpp
 +++ b/src/panels/information/officerenderer.cpp
-@@ -83,7 +83,6 @@ OfficeRenderer *OfficeRenderer::instance()
+@@ -29,6 +29,9 @@ const int IdleTimeout = 60 * 1000;
+ const int MaxCrashes = 3;
+ const qint64 CacheMaxBytes = 200 * 1024 * 1024;
+ const quint32 MaxReplyBytes = 1024 * 1024;
++// Raised whenever the helper exports differently, so PDFs cached before are
++// not shown any more.
++const int CacheVersion = 3;
+ 
+ QString cacheDir()
+ {
+@@ -83,7 +86,6 @@ OfficeRenderer *OfficeRenderer::instance()
  
  bool OfficeRenderer::canRender(const KFileItem &item)
  {
@@ -37,7 +208,7 @@ index 1dc5547..857a1f9 100644
      static const QStringList types = {
          QStringLiteral("application/vnd.oasis.opendocument.text"),
          QStringLiteral("application/vnd.oasis.opendocument.text-template"),
-@@ -99,6 +98,13 @@ bool OfficeRenderer::canRender(const KFileItem &item)
+@@ -99,6 +101,13 @@ bool OfficeRenderer::canRender(const KFileItem &item)
          QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
          QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.slideshow"),
          QStringLiteral("application/rtf"),
@@ -51,6 +222,16 @@ index 1dc5547..857a1f9 100644
      };
      if (item.isDir() || item.localPath().isEmpty()) {
          return false;
+@@ -118,7 +127,8 @@ static QString pdfPath(const QString &path)
+     // again rather than shown as it was.
+     const QByteArray key = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Md5).toHex();
+     const qint64 mtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
+-    return cacheDir() + QLatin1Char('/') + QString::fromLatin1(key) + QLatin1Char('-') + QString::number(mtime) + QStringLiteral(".pdf");
++    return cacheDir() + QLatin1Char('/') + QString::fromLatin1(key) + QLatin1Char('-') + QString::number(mtime) + QStringLiteral("-v")
++        + QString::number(CacheVersion) + QStringLiteral(".pdf");
+ }
+ 
+ QString OfficeRenderer::cachedPdf(const QString &path)
 diff --git a/src/panels/information/officerenderer.h b/src/panels/information/officerenderer.h
 index a5d2b08..77a985b 100644
 --- a/src/panels/information/officerenderer.h

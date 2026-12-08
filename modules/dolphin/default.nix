@@ -13,6 +13,7 @@
             ./text-preview.patch
             ./pdf-preview.patch
             ./office-preview.patch
+            ./sheet-preview.patch
           ];
           buildInputs = (old.buildInputs or [ ]) ++ [
             kfinal.ktexteditor

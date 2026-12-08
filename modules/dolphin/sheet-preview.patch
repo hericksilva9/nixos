@@ -1,0 +1,66 @@
+diff --git a/src/panels/information/dolphin-office-preview.cpp b/src/panels/information/dolphin-office-preview.cpp
+index fb52303..a881d54 100644
+--- a/src/panels/information/dolphin-office-preview.cpp
++++ b/src/panels/information/dolphin-office-preview.cpp
+@@ -37,6 +37,8 @@
+ // Exit status Dolphin reads as "LibreOffice isn't installed".
+ static const int ExitNoOffice = 2;
+ static const uint32_t MaxRequest = 16384;
++// LOK_DOCTYPE_SPREADSHEET, which only the unstable API declares.
++static const int DocTypeSpreadsheet = 1;
+ 
+ static int channelOut = -1;
+ static LibreOfficeKit *office = nullptr;
+@@ -96,7 +98,12 @@ static bool doExport(const std::string &documentUrl, const std::string &pdfUrl)
+     if (!document) {
+         return reply(1, takeError());
+     }
+-    const bool saved = document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", nullptr);
++    // A sheet becomes a single page as big as its content, rather than being
++    // cut into printed pages.
++    const char *options = document->pClass->getDocumentType(document) == DocTypeSpreadsheet
++        ? "{\"SinglePageSheets\":{\"type\":\"boolean\",\"value\":\"true\"}}"
++        : nullptr;
++    const bool saved = document->pClass->saveAs(document, pdfUrl.c_str(), "pdf", options);
+     document->pClass->destroy(document);
+     return saved ? reply(0, std::string()) : reply(1, "Unable to export the document");
+ }
+diff --git a/src/panels/information/officerenderer.cpp b/src/panels/information/officerenderer.cpp
+index 1dc5547..857a1f9 100644
+--- a/src/panels/information/officerenderer.cpp
++++ b/src/panels/information/officerenderer.cpp
+@@ -83,7 +83,6 @@ OfficeRenderer *OfficeRenderer::instance()
+ 
+ bool OfficeRenderer::canRender(const KFileItem &item)
+ {
+-    // Spreadsheets aren't among them: pages would cut their grid apart.
+     static const QStringList types = {
+         QStringLiteral("application/vnd.oasis.opendocument.text"),
+         QStringLiteral("application/vnd.oasis.opendocument.text-template"),
+@@ -99,6 +98,13 @@ bool OfficeRenderer::canRender(const KFileItem &item)
+         QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+         QStringLiteral("application/vnd.openxmlformats-officedocument.presentationml.slideshow"),
+         QStringLiteral("application/rtf"),
++        QStringLiteral("application/vnd.oasis.opendocument.spreadsheet"),
++        QStringLiteral("application/vnd.oasis.opendocument.spreadsheet-template"),
++        QStringLiteral("application/vnd.ms-excel"),
++        QStringLiteral("application/vnd.ms-excel.sheet.macroEnabled.12"),
++        QStringLiteral("application/vnd.ms-excel.sheet.binary.macroEnabled.12"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
++        QStringLiteral("application/vnd.openxmlformats-officedocument.spreadsheetml.template"),
+     };
+     if (item.isDir() || item.localPath().isEmpty()) {
+         return false;
+diff --git a/src/panels/information/officerenderer.h b/src/panels/information/officerenderer.h
+index a5d2b08..77a985b 100644
+--- a/src/panels/information/officerenderer.h
++++ b/src/panels/information/officerenderer.h
+@@ -31,7 +31,7 @@ class OfficeRenderer : public QObject
+ public:
+     static OfficeRenderer *instance();
+ 
+-    /** Whether item is a local text document, presentation or drawing. */
++    /** Whether item is a local text document, spreadsheet, presentation or drawing. */
+     static bool canRender(const KFileItem &item);
+ 
+     /** The cached PDF of the document at path, or an empty string if there is none yet. */

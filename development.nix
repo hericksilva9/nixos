@@ -22,6 +22,8 @@
     PATH = "$HOME/.cargo/bin:$HOME/.local/bin";
     PYTHON_HISTORY = "$HOME/.local/share/python/history";
     HISTFILE = "$HOME/.local/share/bash/history";
+    CLAUDE_CONFIG_DIR = "$HOME/.config/claude";
+    GNUPGHOME = "$HOME/.local/share/gnupg";
   };
 
   systemd.tmpfiles.rules = [
@@ -29,6 +31,7 @@
     "f /home/herick/.local/share/bash/history 0600 herick users -"
     "d /home/herick/.local/share/python 0700 herick users -"
     "f /home/herick/.local/share/python/history 0600 herick users -"
+    "d /home/herick/.local/share/gnupg 0700 herick users -"
   ];
 
 }
